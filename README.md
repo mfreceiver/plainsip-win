@@ -2,7 +2,7 @@
 
 供可信局域网 PBX 试用的单账号语音客户端。目标环境为 Windows 10 1903 及以上或 Windows 11，x64，中文界面。可执行文件未签名。程序使用系统默认麦克风与扬声器，需允许桌面应用使用麦克风。
 
-[下载 Windows x64 免安装版](https://github.com/mfreceiver/plainsip-win/releases/latest/download/PlainSIP-win-x64.zip) · [版本说明、完整源码和校验文件](https://github.com/mfreceiver/plainsip-win/releases)
+[下载 Windows x64 免安装版](https://github.com/mfreceiver/plainsip-win/releases/latest/download/PlainSIP.exe) · [版本说明、源码和校验文件](https://github.com/mfreceiver/plainsip-win/releases)
 
 ## 第一次使用
 
@@ -48,7 +48,9 @@ bash build.sh
 g++ -std=c++17 tests/check.cpp -o build/check && build/check
 ```
 
-生成 dist/PlainSIP.exe。初次构建会校验并解压 build/pj.tar.gz 和 build/ffmpeg.tar.xz，缺失时从上游下载 PJPROJECT 2.16 和 FFmpeg 7.1.2。构建缓存包含绝对路径，移动后须从干净源码重建。
+生成 dist/PlainSIP.exe。发布时运行 `bash package.sh`，仅上传 `dist/PlainSIP.exe` 和 `dist/SHA256SUMS`。对应版本的源码可从 GitHub Release 的 Source code 下载。
+
+初次构建会校验并解压 build/pj.tar.gz 和 build/ffmpeg.tar.xz，缺失时从上游下载 PJPROJECT 2.16 和 FFmpeg 7.1.2。构建缓存包含绝对路径，移动后须从干净源码重建。
 
 ## 回环测试
 

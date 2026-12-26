@@ -14,6 +14,4 @@ build/check
  echo "FFmpeg 7.1.2 / LGPL v2.1 or later"
  cat ../ffmpeg-7.1.2/COPYING.LGPLv2.1
 ) > NOTICES.txt
-zip -q -j dist/PlainSIP-win-x64.zip dist/PlainSIP.exe LICENSE README.md THIRD_PARTY.md NOTICES.txt
-zip -q dist/PlainSIP-source.zip .gitignore .clang-format LICENSE README.md THIRD_PARTY.md NOTICES.txt app.cpp recording.cpp app.rc app.manifest phone.{h,ico,svg} sip.h ui.h client.mk build.sh package.sh tests/{check.cpp,smoke.cpp,pbx.py} build/pj.tar.gz build/ffmpeg.tar.xz
-(cd dist && sha256sum PlainSIP.exe PlainSIP-win-x64.zip PlainSIP-source.zip > SHA256SUMS)
+(cd dist && sha256sum PlainSIP.exe > SHA256SUMS)
