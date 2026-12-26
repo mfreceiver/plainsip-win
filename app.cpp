@@ -2,6 +2,9 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <vector>
+#include <future>
+#include <commctrl.h>
+#include <windowsx.h>
 #include "sip.h"
 #include <sstream>
 #include <ctime>
@@ -16,7 +19,7 @@ const wchar_t *key = L"Software\\PlainSIPTest", *runKey = L"Software\\PlainSIPTe
 const wchar_t *key = L"Software\\PlainSIP",
               *runKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 #endif
-wstring pickup, folder, number, result;
+wstring speedDial, folder, number, result;
 vector<wstring> history;
 bool connected = false, inTray = false;
 int page = 0;
@@ -79,79 +82,369 @@ wstring load(const wchar_t *name, bool protect = false) {
     LocalFree(plain.pbData);
     return s;
 }
-void persist(const wchar_t *name, const vector<wstring> &rows) {
-    wstring all;
-    for (auto &row : rows)
-        all += row + L"\n";
-    if (!save(name, all))
-        warn(L"本地保存失败。");
+bool writeText(const wstring &path, const wstring &text) {
+    auto temp = path + L".tmp";
+    auto data = sip::utf8(text);
+    if (path.empty() || (!text.empty() && data.empty()))
+        return false;
+    HANDLE file = CreateFile(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD written = 0;
+    bool ok = WriteFile(file, data.data(), DWORD(data.size()), &written, nullptr) &&
+              written == data.size() && FlushFileBuffers(file);
+    CloseHandle(file);
+    ok = ok && MoveFileEx(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!ok)
+        DeleteFile(temp.c_str());
+    return ok;
 }
-void startAtLogin(bool enabled) {
-    if (enabled) {
-        wchar_t path[MAX_PATH];
-        if (GetModuleFileName(nullptr, path, MAX_PATH) >= MAX_PATH)
-            return warn(L"程序路径过长。");
-        wstring cmd = L"\"" + wstring(path) + L"\" /tray";
-        if (RegSetKeyValue(HKEY_CURRENT_USER, runKey, L"PlainSIP", REG_SZ, cmd.c_str(),
-                           (cmd.size() + 1) * 2))
-            warn(L"无法设置开机自启。");
-    } else {
+
+wstring recentsPath;
+bool historyReadable = false;
+bool saveHistory(const vector<wstring> &rows) {
+    wstring text;
+    for (const auto &row : rows)
+        text += row + L"\r\n";
+    return historyReadable && writeText(recentsPath, text);
+}
+bool parseHistory(const wstring &text) {
+    vector<wstring> rows;
+    wistringstream stream(text);
+    for (wstring row; getline(stream, row);) {
+        if (!row.empty() && row.back() == L'\r')
+            row.pop_back();
+        if (row.empty())
+            continue;
+        auto fields = split(row, L'\t');
+        if (fields.size() < 2 || fields.size() > 3 || !phone::validDial(fields[1]) ||
+            row.find(L'\0') != wstring::npos)
+            return false;
+        rows.push_back(row);
+        if (rows.size() == 200)
+            break;
+    }
+    history = move(rows);
+    return true;
+}
+bool loadHistory() {
+    if (recentsPath.empty())
+        return false;
+    HANDLE file = CreateFile(recentsPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        if (GetLastError() != ERROR_FILE_NOT_FOUND)
+            return false;
+        // Import only when the file is absent. An empty file means the user cleared the list.
+        DWORD size = 0;
+        auto rc = RegGetValue(HKEY_CURRENT_USER, key, L"History", RRF_RT_REG_BINARY, nullptr, nullptr, &size);
+        if (rc == ERROR_FILE_NOT_FOUND)
+            return true;
+        if (rc || size % sizeof(wchar_t))
+            return false;
+        auto legacy = load(L"History");
+        if (legacy.size() * sizeof(wchar_t) != size || !parseHistory(legacy))
+            return false;
+        if (!writeText(recentsPath, legacy))
+            return false;
+        if (RegDeleteKeyValue(HKEY_CURRENT_USER, key, L"History"))
+            warn(L"记录已迁移，但未能删除注册表中的旧记录。");
+        return true;
+    }
+    DWORD size = GetFileSize(file, nullptr), count = 0;
+    string bytes;
+    if (size <= 4000000)
+        bytes.resize(size);
+    bool ok = size == bytes.size() && ReadFile(file, bytes.data(), size, &count, nullptr) && count == size;
+    CloseHandle(file);
+    if (!ok)
+        return false;
+    if (bytes.compare(0, 3, "\xef\xbb\xbf") == 0)
+        bytes.erase(0, 3);
+    wstring text(bytes.size(), 0);
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), bytes.size(),
+                                text.data(), text.size());
+    if (!n && !bytes.empty())
+        return false;
+    text.resize(n);
+    return parseHistory(text);
+}
+bool startAtLogin(bool enabled) {
+    if (!enabled) {
         auto rc = RegDeleteKeyValue(HKEY_CURRENT_USER, runKey, L"PlainSIP");
-        if (rc && rc != ERROR_FILE_NOT_FOUND)
-            warn(L"无法关闭开机自启。");
+        return !rc || rc == ERROR_FILE_NOT_FOUND;
+    }
+    wchar_t path[MAX_PATH];
+    DWORD len = GetModuleFileName(nullptr, path, MAX_PATH);
+    if (!len || len >= MAX_PATH)
+        return false;
+    wstring cmd = L"\"" + wstring(path) + L"\" /tray";
+    return !RegSetKeyValue(HKEY_CURRENT_USER, runKey, L"PlainSIP", REG_SZ, cmd.c_str(),
+                           (cmd.size() + 1) * sizeof(wchar_t));
+}
+bool pinned = false, automatic = false, pendingRecord = false;
+bool editing = false, dirty = false;
+wstring callId, callStamp;
+vector<future<void>> jobs;
+void convertRecording(wstring base);
+bool ensureFolder() {
+    if (folder.empty())
+        return false;
+    if (CreateDirectory(folder.c_str(), nullptr))
+        return true;
+    auto attr = GetFileAttributes(folder.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+wstring basePath(const wstring &id) {
+    return folder + L"\\" + id;
+}
+bool exists(const wstring &path) {
+    auto a = GetFileAttributes(path.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+wstring uniqueTime() {
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    wchar_t text[48];
+    swprintf(text, 48, L"%04d%02d%02d-%02d%02d%02d-%03d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
+             t.wSecond, t.wMilliseconds);
+    wstring name = text;
+    for (int n = 1;; n++) {
+        auto path = basePath(name);
+        if (!exists(path + L".wav") && !exists(path + L".m4a") && !exists(path + L".txt"))
+            return name;
+        name = wstring(text) + L"-" + to_wstring(n);
     }
 }
+bool saveNote() {
+    KillTimer(win, 2);
+    if (!dirty)
+        return true;
+    auto path = basePath(callId) + L".txt";
+    auto text = value(128);
+    bool ok = (text.empty() && !exists(path)) || (ensureFolder() && writeText(path, text));
+    dirty = !ok;
+    label(129, ok ? L"备注已保存" : L"保存失败，请检查目录权限或复制备注");
+    return ok;
+}
+void startRecording() {
+    pendingRecord = false;
+    if (ensureFolder() && sip::record(basePath(callId) + L".wav"))
+        return;
+    label(102, L"录音失败");
+    warn(L"录音启动失败，请检查程序目录下 Recordings 文件夹的写入权限和磁盘空间。");
+}
+// Version 0.1.0 rows only contain a summary and a number.
+wstring historyPath(const wstring &row) {
+    auto parts = split(row, L'\t');
+    if (folder.empty() || parts.size() != 3 || parts[2].size() < 19 ||
+        parts[2].find_first_not_of(L"0123456789-") != wstring::npos)
+        return {};
+    return basePath(parts[2]);
+}
+wstring audioFor(const wstring &row) {
+    auto base = historyPath(row);
+    if (!base.empty())
+        for (auto ext : {L".m4a", L".wav"})
+            if (exists(base + ext))
+                return base + ext;
+    return {};
+}
+wstring noteFor(const wstring &row) {
+    auto base = historyPath(row);
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (!base.empty() && GetFileAttributesEx((base + L".txt").c_str(), GetFileExInfoStandard, &info) &&
+        info.nFileSizeLow)
+        return base + L".txt";
+    return {};
+}
+void reveal(const wstring &row) {
+    auto file = audioFor(row);
+    if (file.empty())
+        return warn(L"未找到录音文件。");
+    auto path = ILCreateFromPath(file.c_str());
+    auto directory = ILCreateFromPath(folder.c_str());
+    PCUITEMID_CHILD child = path ? ILFindLastID(path) : nullptr;
+    bool ok = directory && child && SUCCEEDED(SHOpenFolderAndSelectItems(directory, 1, &child, 0));
+    ILFree(directory);
+    ILFree(path);
+    if (!ok)
+        warn(L"无法在资源管理器中定位录音文件。");
+}
 #include "ui.h"
+void dial(wstring dest);
+void historyAction(int index, bool open) {
+    if (index < 0 || size_t(index) >= history.size())
+        return;
+    if (open)
+        return reveal(history[index]);
+    if (sip::call != -1 || sip::status() != 200)
+        return warn(L"请先注册并结束当前通话。");
+    auto parts = split(history[index], L'\t');
+    if (parts.size() > 1)
+        dial(parts[1]);
+}
+LRESULT CALLBACK listProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
+        DWORD hit = SendMessage(h, LB_ITEMFROMPOINT, 0, l);
+        int index = LOWORD(hit);
+        RECT rect{};
+        POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        if (!HIWORD(hit) && size_t(index) < history.size() &&
+            SendMessage(h, LB_GETITEMRECT, index, (LPARAM)&rect) != LB_ERR && PtInRect(&rect, pt)) {
+            int x = rect.right - pt.x;
+            int step = ui::actionWidth();
+            auto &row = history[index];
+            if (x <= step || (x <= 2 * step && !audioFor(row).empty())) {
+                if (msg == WM_LBUTTONDOWN)
+                    historyAction(index, x > step);
+                return 0;
+            }
+            int noteX = audioFor(row).empty() ? step : 2 * step;
+            if (x > noteX && x <= noteX + step && !noteFor(row).empty()) {
+                if (msg == WM_LBUTTONDOWN && (INT_PTR)ShellExecute(win, L"open", noteFor(row).c_str(),
+                                                                   nullptr, nullptr, SW_SHOW) <= 32)
+                    warn(L"无法打开备注文件。");
+                return 0;
+            }
+        }
+    }
+    return DefSubclassProc(h, msg, w, l);
+}
+
+void editNote(bool show) {
+    editing = show;
+    for (int i = 110; i <= 121; i++)
+        ShowWindow(item(i), page == 0 && !show ? SW_SHOW : SW_HIDE);
+    for (int i : {128, 129})
+        ShowWindow(item(i), page == 0 && show ? SW_SHOW : SW_HIDE);
+    label(127, show ? L"拨号盘" : L"备注");
+    if (page == 0)
+        SetFocus(item(show ? 128 : 100));
+}
 void showActions() {
     bool active = sip::call != -1;
-    for (int id = 122; id <= 126; id++) {
-        bool visible = page == 0 && (id >= 124) == active;
+    bool retry = editing && !active;
+    if (bool(GetWindowLong(item(22), GWL_STYLE) & WS_VISIBLE) != (page == 0 && !active))
+        ShowWindow(item(22), page == 0 && !active ? SW_SHOW : SW_HIDE);
+    for (int id = 122; id <= 127; id++) {
+        bool visible = page == 0 && (retry ? id == 127 : (id >= 124) == active);
         if (bool(GetWindowLong(item(id), GWL_STYLE) & WS_VISIBLE) != visible)
             ShowWindow(item(id), visible ? SW_SHOW : SW_HIDE);
     }
 }
+WORD speedKey = 0;
+int hotkeyId = 0;
+bool registerSpeedKey(int id, WORD chord) {
+    UINT keyCode = LOBYTE(chord), flags = HIBYTE(chord);
+    UINT mods = (flags & HOTKEYF_CONTROL ? MOD_CONTROL : 0) |
+                (flags & HOTKEYF_ALT ? MOD_ALT : 0) | (flags & HOTKEYF_SHIFT ? MOD_SHIFT : 0);
+    if (!keyCode || (!(mods & (MOD_CONTROL | MOD_ALT)) && (keyCode < VK_F1 || keyCode > VK_F11)))
+        return false;
+    return RegisterHotKey(win, id, mods | MOD_NOREPEAT, keyCode);
+}
+void updateSpeedButtons() {
+    WORD chord = send(416, HKM_GETHOTKEY);
+    EnableWindow(item(418), chord != 0);
+    EnableWindow(item(415), value(409) != speedDial || chord != speedKey || (speedKey && !hotkeyId));
+}
+void saveSpeedDial() {
+    auto dest = value(409);
+    WORD chord = send(416, HKM_GETHOTKEY);
+    if (!dest.empty() && !phone::validDial(dest))
+        return warn(L"请输入有效的快速拨号号码或功能码。");
+    if (dest.empty() && chord)
+        return warn(L"请填写快速拨号号码，或先清除快捷键。");
+    // Reserve the replacement first so a conflict cannot break the existing binding.
+    int next = chord ? hotkeyId : 0;
+    if (chord && (!hotkeyId || chord != speedKey)) {
+        next = hotkeyId == 1 ? 2 : 1;
+        if (!registerSpeedKey(next, chord))
+            return warn(L"快捷键已被占用或不可用。请换用 Ctrl 或 Alt 组合键，或 F1 至 F11。");
+    }
+    if (!save(L"SpeedDial", dest + L"\n" + to_wstring(chord), true)) {
+        if (next && next != hotkeyId)
+            UnregisterHotKey(win, next);
+        return warn(L"快速拨号保存失败。");
+    }
+    if (hotkeyId && next != hotkeyId)
+        UnregisterHotKey(win, hotkeyId);
+    hotkeyId = next;
+    speedKey = chord;
+    speedDial = dest;
+    updateSpeedButtons();
+}
+void loadSpeedDial() {
+    auto saved = split(load(L"SpeedDial", true), L'\n');
+    if (saved.size() == 2) {
+        speedDial = saved[0];
+        auto keyValue = wcstoul(saved[1].c_str(), nullptr, 10);
+        speedKey = keyValue <= 0xffff ? WORD(keyValue) : 0;
+    } else {
+        // Earlier versions stored the number separately or inside the SIP account.
+        auto legacy = load(L"Pickup", true);
+        auto fields = split(load(L"Account", true), L'\n');
+        speedDial = legacy.empty() ? (fields.size() == 6 ? fields[4] : L"") : legacy.substr(1);
+    }
+    if (speedKey && phone::validDial(speedDial)) {
+        if (registerSpeedKey(1, speedKey))
+            hotkeyId = 1;
+        else
+            warn(L"快速拨号快捷键不可用，请在设置中重新保存或更换快捷键。");
+    }
+}
+void restoreFields() {
+    auto fields = split(load(L"Account", true), L'\n');
+    if (fields.size() != 6 && fields.size() != 5)
+        fields = {L"", L"5060", L"", L"", L"."};
+    label(402, fields[0]);
+    label(403, fields[1]);
+    label(406, fields[2]);
+    label(407, fields[3]);
+    label(409, speedDial);
+    send(416, HKM_SETHOTKEY, speedKey);
+    updateSpeedButtons();
+}
 void showPage(int next) {
+    if (editing && !saveNote())
+        return;
+    if (page == 3 && next != 3)
+        restoreFields();
     page = next;
     ShowWindow(item(20), page ? SW_SHOW : SW_HIDE);
-    for (int id : {22, 23})
-        ShowWindow(item(id), page ? SW_HIDE : SW_SHOW);
+    ShowWindow(item(10), page ? SW_HIDE : SW_SHOW);
+    label(20, page == 2 ? L"通话记录" : L"设置");
     for (int group : {0, 2, 3})
         for (int id = 100 * (group + 1); id < 100 * (group + 1) + 30; id++)
             if (auto h = item(id))
                 ShowWindow(h, group == page ? SW_SHOW : SW_HIDE);
+    ShowWindow(item(303), page == 2 && history.empty() ? SW_SHOW : SW_HIDE);
+    ShowWindow(item(300), page == 2 && !history.empty() ? SW_SHOW : SW_HIDE);
+    editNote(false);
     showActions();
-    SetFocus(item(page == 0 ? 100 : page == 2 ? 300 : 402));
+    SetFocus(item(page == 0 ? 100 : page == 2 ? (history.empty() ? 20 : 300) : 402));
 }
 void login(bool update) {
-    auto host = value(402), port = value(403), user = value(406), pass = value(407), code = value(409);
-    if (!phone::validAccount(host, port, user) || (!code.empty() && !phone::validDial(code)))
-        return warn(L"请检查地址、端口、用户名及抢接码。");
+    auto host = value(402), port = value(403), user = value(406), pass = value(407);
+    if (!phone::validAccount(host, port, user))
+        return warn(L"请检查地址、端口及用户名。");
     if (update) {
-        if (!save(L"Account", host + L"\n" + port + L"\n" + user + L"\n" + pass + L"\n" + code + L"\n.",
-                  true))
+        if (!speedDial.empty() && load(L"SpeedDial", true).empty() &&
+            !save(L"SpeedDial", speedDial + L"\n0", true))
+            return warn(L"旧快速拨号号码迁移失败，账号未更新。");
+        if (!save(L"Account", host + L"\n" + port + L"\n" + user + L"\n" + pass + L"\n.", true))
             return warn(L"无法加密保存账号。");
-        startAtLogin(IsDlgButtonChecked(win, 410) == BST_CHECKED);
     }
-    pickup = code;
     if (!sip::login(host + L":" + port, user, pass))
-        return warn(L"无法创建 SIP 账号。");
-    showPage(0);
+        warn(L"无法创建 SIP 账号。");
 }
 void refreshHistory() {
     send(300, LB_RESETCONTENT);
-    HDC dc = GetDC(item(300));
-    auto old = SelectObject(dc, ui::small);
-    int width = 0;
-    for (auto row : history) {
-        replace(row.begin(), row.end(), L'\t', L' ');
+    for (auto &row : history)
         send(300, LB_ADDSTRING, 0, (LPARAM)row.c_str());
-        SIZE size{};
-        GetTextExtentPoint32(dc, row.c_str(), int(row.size()), &size);
-        width = max(width, int(size.cx) + 8);
-    }
-    SelectObject(dc, old);
-    ReleaseDC(item(300), dc);
-    send(300, LB_SETHORIZONTALEXTENT, width);
+    ShowWindow(item(303), page == 2 && history.empty() ? SW_SHOW : SW_HIDE);
+    ShowWindow(item(300), page == 2 && !history.empty() ? SW_SHOW : SW_HIDE);
 }
 wstring stamp(const wchar_t *fmt) {
     time_t now = time(nullptr);
@@ -164,6 +457,13 @@ wstring duration() {
     return to_wstring(sec / 60) + L":" + (sec % 60 < 10 ? L"0" : L"") + to_wstring(sec % 60);
 }
 void tick() {
+    for (auto it = jobs.begin(); it != jobs.end();) {
+        if (it->wait_for(chrono::seconds(0)) == future_status::ready) {
+            it = jobs.erase(it);
+            InvalidateRect(item(300), nullptr, FALSE);
+        } else
+            ++it;
+    }
     int code = sip::status();
     wstring status = code < 0      ? L"未注册"
                      : code == 200 ? L"已注册"
@@ -181,7 +481,7 @@ void tick() {
     bool active = sip::call != -1;
     bool ready = !active && code == 200;
     showActions();
-    for (int id : {122, 123, 301})
+    for (int id : {122, 123})
         EnableWindow(item(id), ready);
     EnableWindow(item(413), !active && sip::account != -1);
     EnableWindow(item(412), !active && sip::started);
@@ -203,20 +503,24 @@ void tick() {
                     connected = true;
                     since = GetTickCount64();
                 }
+                if (pendingRecord && sip::slot >= 0) {
+                    startRecording();
+                    if (sip::call == -1)
+                        return;
+                }
                 result = (sip::slot < 0 ? L"等待音频  " : L"通话中  ") + duration();
             } else if (info.state == PJSIP_INV_STATE_EARLY)
                 result = L"正在振铃…";
         }
     }
-    wstring hint = !result.empty() ? result : code < 0 ? L"请在设置中注册分机" : L"输入分机号或功能码";
-    if (hint != value(102))
-        label(102, hint);
+    if (result != value(102))
+        label(102, result);
     ui::updateMeters();
     EnableWindow(item(125), connected && sip::slot >= 0);
-    EnableWindow(item(126), connected && (sip::slot >= 0 || sip::recorder != -1));
+    EnableWindow(item(126), connected && sip::slot >= 0 && sip::recorder == -1);
     if (auto caption = sip::muted ? L"取消静音" : L"静音"; value(125) != caption)
         label(125, caption);
-    if (auto caption = sip::recorder != -1 ? L"停止录音" : L"录音"; value(126) != caption)
+    if (auto caption = sip::recorder != -1 ? L"录音中" : L"录音"; value(126) != caption)
         label(126, caption);
 }
 void dial(wstring dest) {
@@ -224,8 +528,16 @@ void dial(wstring dest) {
         return;
     if (!phone::validDial(dest))
         return warn(L"请输入有效号码或功能码。");
+    if (!saveNote())
+        return warn(L"上次备注尚未保存，请先复制或保存备注。");
     if (!sip::dial(dest))
         return warn(L"呼叫失败，请检查注册和音频设备。");
+    callId = uniqueTime();
+    callStamp = stamp(L"%m-%d %H:%M");
+    label(128, L"");
+    dirty = false;
+    label(129, L"通话备注 · 自动保存");
+    pendingRecord = automatic;
     number = dest;
     result = L"正在呼叫…";
     label(100, dest);
@@ -233,18 +545,38 @@ void dial(wstring dest) {
     tick();
 }
 void finish(int code) {
-    result = connected ? L"通话结束  " + duration() : L"未接通  " + to_wstring(code);
+    wstring summary = connected ? L"通话结束  " + duration() : L"未接通  " + to_wstring(code);
+    bool recorded = sip::recorder != -1;
     sip::reset();
     connected = false;
-    history.insert(history.begin(), stamp(L"%m-%d %H:%M") + L"    " + result + L"    \t" + number);
+    if (saveNote())
+        editNote(false);
+    else
+        label(127, L"重试保存");
+    wstring row = callStamp + L"    " + summary + L"\t" + number + L"\t" + callId;
+    if (recorded) {
+        try {
+            jobs.push_back(async(launch::async, convertRecording, basePath(callId)));
+        } catch (const system_error &) {
+            // The WAV remains available if a worker cannot start.
+        }
+    }
+    history.insert(history.begin(), row);
+    number.clear();
+    label(100, L"");
+    pendingRecord = false;
+    result = summary;
+    if (page == 0 && !editing)
+        SetFocus(item(100));
     if (history.size() > 200)
         history.resize(200);
-    persist(L"History", history);
+    if (!saveHistory(history))
+        warn(L"通话记录未保存，请检查程序目录权限和 Recents.txt。");
     refreshHistory();
     tick();
 }
 void command(int id, int event) {
-    if (id == 20 || id == 22 || id == 23)
+    if (id == 20 || id == 22)
         return showPage(id - 20);
     if (id >= 110 && id <= 121) {
         auto digit = value(id);
@@ -258,7 +590,20 @@ void command(int id, int event) {
         return;
     }
     switch (id) {
+    case 24:
+        if (SetWindowPos(win, pinned ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
+            pinned = !pinned;
+            label(24, pinned ? L"取消置顶" : L"置顶");
+            InvalidateRect(item(24), nullptr, FALSE);
+        }
+        break;
+    case 25:
+        ShowWindow(win, inTray ? SW_HIDE : SW_MINIMIZE);
+        break;
     case 100:
+        if (event == EN_SETFOCUS)
+            HideCaret(item(100));
         if (event == EN_CHANGE && sip::call == -1)
             result.clear();
         break;
@@ -267,6 +612,11 @@ void command(int id, int event) {
             dial(value(100));
         break;
     case IDCANCEL:
+        if (editing) {
+            if (saveNote())
+                editNote(false);
+            return;
+        }
         if (page)
             return showPage(0);
         SendMessage(win, WM_CLOSE, 0, 0);
@@ -280,12 +630,9 @@ void command(int id, int event) {
             dial(value(100));
         break;
     case 123:
-        if (pickup.empty()) {
-            showPage(3);
-            SetFocus(item(409));
-            warn(L"请先填写交换机抢接码并保存。");
-        } else
-            dial(pickup);
+        if (speedDial.empty())
+            return warn(L"请右键点击托盘图标，进入设置并保存快速拨号号码。");
+        dial(speedDial);
         break;
     case 124:
         if (sip::call != -1)
@@ -296,33 +643,62 @@ void command(int id, int event) {
             warn(L"静音切换失败。");
         break;
     case 126:
-        if (sip::recorder != -1)
-            sip::stopRecording();
-        else if (folder.empty() || !sip::record(folder + stamp(L"\\%Y%m%d-%H%M%S-") +
-                                                to_wstring(GetTickCount64()) + L".wav"))
-            warn(L"无法创建录音文件。");
+        if (connected && sip::recorder == -1 && sip::slot >= 0)
+            startRecording();
+        break;
+    case 127:
+        if (!editing || saveNote())
+            editNote(!editing);
+        break;
+    case 128:
+        if (event == EN_CHANGE && editing) {
+            dirty = true;
+            label(129, L"正在保存备注…");
+            SetTimer(win, 2, 450, nullptr);
+        }
         break;
     case 304:
-        if (!folder.empty())
-            ShellExecute(win, L"open", folder.c_str(), nullptr, nullptr, SW_SHOW);
+        if (!ensureFolder() ||
+            (INT_PTR)ShellExecute(win, L"open", folder.c_str(), nullptr, nullptr, SW_SHOW) <= 32)
+            warn(L"无法打开录音目录。");
         break;
     case 300:
-        if (event != LBN_DBLCLK)
-            break;
-        [[fallthrough]];
-    case 301: {
-        int i = send(300, LB_GETCURSEL);
-        if (i >= 0)
-            dial(split(history[i], L'\t').back());
+        if (event == LBN_DBLCLK)
+            historyAction(send(300, LB_GETCURSEL), false);
         break;
-    }
     case 302:
-        if (confirm(L"清空通话记录？录音文件将保留。")) {
+        if (confirm(L"清空通话记录？录音与备注文件将保留。")) {
+            if (!saveHistory({}))
+                return warn(L"无法写入 Recents.txt，未清空通话记录。");
             history.clear();
-            persist(L"History", history);
             refreshHistory();
         }
         break;
+    case 409:
+    case 416:
+        if (event == EN_CHANGE)
+            updateSpeedButtons();
+        break;
+    case 418:
+        send(416, HKM_SETHOTKEY, 0);
+        updateSpeedButtons();
+        break;
+    case 415:
+        saveSpeedDial();
+        break;
+    case 410:
+    case 414: {
+        if (event != BN_CLICKED)
+            break;
+        bool enabled = IsDlgButtonChecked(win, id) == BST_CHECKED;
+        if (id == 410 ? !startAtLogin(enabled) : !save(L"Automatic", enabled ? L"1" : L"0")) {
+            CheckDlgButton(win, id, enabled ? BST_UNCHECKED : BST_CHECKED);
+            return warn(id == 410 ? L"自启设置保存失败。" : L"自动录音设置保存失败。");
+        }
+        if (id == 414)
+            automatic = enabled;
+        break;
+    }
     case 412:
         login(true);
         break;
@@ -335,10 +711,21 @@ void restore() {
     ShowWindow(win, SW_RESTORE);
     SetForegroundWindow(win);
 }
+void openSettings() {
+    if (sip::call != -1)
+        return;
+    restore();
+    showPage(3);
+}
 void addTray() {
     inTray = Shell_NotifyIcon(NIM_ADD, &tray);
-    if (!inTray)
-        restore();
+    if (inTray)
+        KillTimer(win, 3);
+    else {
+        SetTimer(win, 3, 3000, nullptr);
+        if (!IsWindowVisible(win))
+            restore();
+    }
 }
 void init() {
     taskbar = RegisterWindowMessage(L"TaskbarCreated");
@@ -353,45 +740,65 @@ void init() {
     wcscpy(tray.szTip, L"PlainSIP");
     addTray();
     ui::initFonts();
+    HWND tips = CreateWindowEx(
+        WS_EX_TOPMOST, TOOLTIPS_CLASS, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, win, nullptr, GetModuleHandle(nullptr), nullptr);
+    for (int id : {22, 24, 25, 101, 122, 123}) {
+        TOOLINFO tool{};
+        tool.cbSize = sizeof(tool);
+        tool.hwnd = win;
+        tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        tool.uId = (UINT_PTR)item(id);
+        auto text = id == 24 ? L"切换窗口置顶" : value(id);
+        tool.lpszText = text.data();
+        SendMessage(tips, TTM_ADDTOOL, 0, (LPARAM)&tool);
+    }
     for (int id : {100, 406, 409})
         send(id, EM_SETLIMITTEXT, 64);
+    send(128, EM_SETLIMITTEXT, 32000);
     send(403, EM_SETLIMITTEXT, 5);
     send(402, EM_SETLIMITTEXT, 253);
     send(407, EM_SETLIMITTEXT, 256);
-    label(403, L"5060");
+    loadSpeedDial();
+    restoreFields();
     DWORD bytes = 0;
     if (!RegGetValue(HKEY_CURRENT_USER, runKey, L"PlainSIP", RRF_RT_REG_SZ, nullptr, nullptr, &bytes))
         CheckDlgButton(win, 410, BST_CHECKED);
     wchar_t path[MAX_PATH];
-    if (SUCCEEDED(SHGetFolderPath(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, path))) {
-        folder = wstring(path) + L"\\PlainSIP\\Recordings";
-        int rc = SHCreateDirectoryEx(win, folder.c_str(), nullptr);
-        if (rc && rc != ERROR_ALREADY_EXISTS)
-            folder.clear();
+    DWORD len = GetModuleFileName(nullptr, path, MAX_PATH);
+    if (len && len < MAX_PATH) {
+        auto dir = wstring(path).substr(0, wstring(path).find_last_of(L'\\') + 1);
+        folder = dir + L"Recordings";
+        recentsPath = dir + L"Recents.txt";
     }
-    history = split(load(L"History"), L'\n');
+    automatic = load(L"Automatic") == L"1";
+    CheckDlgButton(win, 414, automatic ? BST_CHECKED : BST_UNCHECKED);
+    SetWindowSubclass(item(300), listProc, 1, 0);
+    send(300, LB_SETITEMHEIGHT, 0, MulDiv(56, GetDpiForWindow(win), 96));
+    historyReadable = loadHistory();
+    if (!historyReadable)
+        warn(L"无法读取或迁移通话记录。请检查 Recents.txt 格式和程序目录权限后重启。");
     refreshHistory();
     showPage(0);
     if (!sip::start(win))
         warn(L"SIP 引擎启动失败。");
-    else {
-        auto p = split(load(L"Account", true), L'\n');
-        if (p.size() == 6) {
-            int fields[] = {402, 403, 406, 407, 409};
-            for (int i = 0; i < 5; i++)
-                label(fields[i], p[i]);
-            login(false);
-        }
-    }
+    else if (!value(402).empty())
+        login(false);
     SetTimer(win, 1, 70, nullptr);
     tick();
 }
 void shutdownPhone() {
+    if (!saveNote() && !confirm(L"备注未保存，仍要退出？"))
+        return;
+    if (hotkeyId)
+        UnregisterHotKey(win, hotkeyId);
+    hotkeyId = 0;
     KillTimer(win, 1);
     Shell_NotifyIcon(NIM_DELETE, &tray);
     if (sip::started) {
         pjsua_call_hangup_all();
-        sip::reset();
+        if (sip::call != -1)
+            finish(487);
         pjsua_destroy();
         sip::started = false;
     }
@@ -405,8 +812,30 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
     switch (msg) {
     case WM_INITDIALOG:
         win = h;
+        SetWindowText(h, L"PlainSIP");
         init();
         return FALSE;
+    case WM_HOTKEY:
+        if (hotkeyId && w == WPARAM(hotkeyId) && IsWindowEnabled(win) &&
+            !(page == 3 && IsWindowVisible(win)) && !editing && sip::call == -1 && sip::status() == 200) {
+            restore();
+            dial(speedDial);
+        }
+        return TRUE;
+    case WM_MEASUREITEM:
+        if (w != 300)
+            return FALSE;
+        ((MEASUREITEMSTRUCT *)l)->itemHeight = MulDiv(56, GetDpiForWindow(h), 96);
+        return TRUE;
+    case WM_LBUTTONDOWN: {
+        RECT top{0, 0, 0, 27};
+        MapDialogRect(h, &top);
+        if (GET_Y_LPARAM(l) < top.bottom) {
+            SendMessage(h, WM_NCLBUTTONDOWN, HTCAPTION, GetMessagePos());
+            return TRUE;
+        }
+        return FALSE;
+    }
     case WM_CTLCOLORDLG:
         return (INT_PTR)GetStockObject(WHITE_BRUSH);
     case WM_CTLCOLORSTATIC:
@@ -415,10 +844,19 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
         SetBkColor((HDC)w, ui::white);
         return (INT_PTR)GetStockObject(WHITE_BRUSH);
     case WM_DRAWITEM:
-        ui::draw(*(DRAWITEMSTRUCT *)l);
+        if (w == 300)
+            ui::drawRow(*(DRAWITEMSTRUCT *)l);
+        else
+            ui::draw(*(DRAWITEMSTRUCT *)l);
         return TRUE;
     case WM_TIMER:
-        tick();
+        if (w == 3) {
+            if (!inTray)
+                addTray();
+        } else if (w == 2)
+            saveNote();
+        else
+            tick();
         break;
     case WM_COMMAND:
         command(LOWORD(w), HIWORD(w));
@@ -450,12 +888,16 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
             GetCursorPos(&pt);
             HMENU m = CreatePopupMenu();
             AppendMenu(m, MF_STRING, 1, L"打开 PlainSIP");
+            AppendMenu(m, MF_STRING | (sip::call != -1 ? MF_GRAYED : 0), 3, L"设置");
+            AppendMenu(m, MF_SEPARATOR, 0, nullptr);
             AppendMenu(m, MF_STRING, 2, L"退出");
             SetForegroundWindow(win);
             int choice = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, win, nullptr);
             DestroyMenu(m);
             if (choice == 1)
                 restore();
+            if (choice == 3)
+                openSettings();
             if (choice == 2 && (sip::call == -1 || confirm(L"挂断并退出？")))
                 shutdownPhone();
         }
@@ -478,6 +920,10 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int) {
     ULONG_PTR token;
     if (Gdiplus::GdiplusStartup(&token, &startup, nullptr) != Gdiplus::Ok)
         return 1;
+    HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_HOTKEY_CLASS};
+    if (!InitCommonControlsEx(&controls))
+        return 1;
     if (!CreateDialog(app, MAKEINTRESOURCE(1), nullptr, dialog)) {
         MessageBox(nullptr, L"无法创建窗口。", L"PlainSIP", MB_ICONERROR);
         return 1;
@@ -486,12 +932,16 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int) {
         ShowWindow(win, SW_SHOW);
     MSG msg;
     while (GetMessage(&msg, nullptr, 0, 0) > 0) {
+        if (page == 2 && msg.hwnd == item(300) && msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+            historyAction(send(300, LB_GETCURSEL), GetKeyState(VK_CONTROL) < 0);
+            continue;
+        }
         if (page == 0 && msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && msg.hwnd == item(100)) {
             if (IsWindowEnabled(item(122)))
                 command(122, 0);
             continue;
         }
-        if (page == 0 && connected && msg.message == WM_CHAR &&
+        if (page == 0 && !editing && connected && msg.message == WM_CHAR &&
             ((msg.wParam >= '0' && msg.wParam <= '9') || msg.wParam == '*' || msg.wParam == '#')) {
             if (!sip::tone((char)msg.wParam))
                 warn(L"未能发送 DTMF。");
@@ -502,6 +952,9 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int) {
             DispatchMessage(&msg);
         }
     }
+    jobs.clear();
+    if (SUCCEEDED(com))
+        CoUninitialize();
     Gdiplus::GdiplusShutdown(token);
     CloseHandle(mutex);
     return 0;

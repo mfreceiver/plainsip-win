@@ -41,7 +41,7 @@ inline bool start(HWND owner) {
     pjsua_config cfg;
     pjsua_config_default(&cfg);
     cfg.max_calls = 2; // reserve a slot to reject an incoming INVITE
-    cfg.user_agent = pj_str((char *)"PlainSIP/0.1.0");
+    cfg.user_agent = pj_str((char *)"PlainSIP/0.2.0");
     cfg.cb.on_call_state = stateChanged;
     cfg.cb.on_incoming_call = incoming;
     cfg.cb.on_call_transfer_request = [](int, const pj_str_t *, pjsip_status_code *code) {

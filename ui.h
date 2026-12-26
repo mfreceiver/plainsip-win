@@ -39,6 +39,123 @@ void updateMeters() {
     update(103, input, mic);
     update(104, output, speaker);
 }
+int px(int n) {
+    return MulDiv(n, GetDpiForWindow(win), 96);
+}
+int actionWidth() {
+    return px(39);
+}
+void icon(HDC dc, int id, int x, int y, COLORREF color) {
+    using namespace Gdiplus;
+    Graphics g(dc);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.TranslateTransform(float(x), float(y));
+    g.ScaleTransform(GetDpiForWindow(win) / 96.f, GetDpiForWindow(win) / 96.f);
+    Color c;
+    c.SetFromCOLORREF(color);
+    Pen p(c, 1.65f);
+    p.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+    p.SetLineJoin(LineJoinRound);
+    switch (id) {
+    case 20:
+        g.DrawLine(&p, 6, 0, -6, 0);
+        g.DrawLine(&p, -6, 0, 0, -6);
+        g.DrawLine(&p, -6, 0, 0, 6);
+        break;
+    case 22:
+        g.DrawArc(&p, -9, -9, 18, 18, 210, 300);
+        g.DrawLine(&p, -9, -9, -9, -3);
+        g.DrawLine(&p, -9, -3, -4, -3);
+        g.DrawLine(&p, 0, -5, 0, 0);
+        g.DrawLine(&p, 0, 0, 4, 2);
+        break;
+    case 123: {
+        Point bolt[] = {{2, -10}, {-8, 1}, {-1, 1}, {-3, 10}, {8, -2}, {1, -2}};
+        SolidBrush fill(c);
+        g.FillPolygon(&fill, bolt, 6);
+        g.DrawPolygon(&p, bolt, 6);
+        break;
+    }
+    case 24: {
+        if (!pinned)
+            g.RotateTransform(38);
+        Point pin[] = {{-5, -7}, {5, -7}, {4, -6}, {4, -1}, {6, 2}, {-6, 2}, {-4, -1}, {-4, -6}};
+        g.DrawPolygon(&p, pin, 8);
+        g.DrawLine(&p, 0, 2, 0, 8);
+        break;
+    }
+    case 25:
+        g.DrawLine(&p, -6, 2, 6, 2);
+        break;
+    case 103:
+        g.DrawArc(&p, -3, -8, 6, 6, 180, 180);
+        g.DrawLine(&p, -3, -5, -3, 0);
+        g.DrawLine(&p, 3, -5, 3, 0);
+        g.DrawArc(&p, -3, -3, 6, 6, 0, 180);
+        g.DrawArc(&p, -6, -6, 12, 12, 0, 180);
+        g.DrawLine(&p, 0, 6, 0, 8);
+        break;
+    case 104: {
+        Point speaker[] = {{-8, -3}, {-5, -3}, {0, -7}, {0, 7}, {-5, 3}, {-8, 3}};
+        g.DrawPolygon(&p, speaker, 6);
+        g.DrawArc(&p, -2, -5, 7, 10, -50, 100);
+        g.DrawArc(&p, -5, -8, 14, 16, -48, 96);
+        break;
+    }
+    case 301: {
+        Point phone[] = {{-8, -7}, {-4, -8}, {-2, -3}, {-4, -1}, {0, 4}, {3, 2}, {8, 4}, {7, 8}};
+        g.DrawLines(&p, phone, 8);
+        g.DrawBezier(&p, 7, 8, 0, 9, -9, 0, -8, -7);
+        break;
+    }
+    case 305: {
+        g.DrawRectangle(&p, -6, -8, 12, 16);
+        for (int y = -4; y <= 4; y += 4)
+            g.DrawLine(&p, -3, y, 3, y);
+        break;
+    }
+    case 304: {
+        Point folder[] = {{-9, 6}, {-9, -7}, {-3, -7}, {0, -4}, {8, -4}, {8, 6}};
+        g.DrawPolygon(&p, folder, 6);
+        g.DrawLine(&p, -9, -2, 8, -2);
+        break;
+    }
+    }
+}
+void drawRow(const DRAWITEMSTRUCT &d) {
+    if (d.itemID >= history.size())
+        return;
+    auto &row = history[d.itemID];
+    auto parts = split(row, L'\t');
+    if (parts.size() < 2)
+        return;
+    HDC dc = d.hDC;
+    int saved = SaveDC(dc);
+    RECT r = d.rcItem;
+    int y = (r.top + r.bottom) / 2, step = actionWidth();
+    SetDCBrushColor(dc, d.itemState & ODS_SELECTED ? mint : white);
+    FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, ink);
+    SelectObject(dc, textFont);
+    bool audio = !audioFor(row).empty(), note = !noteFor(row).empty();
+    RECT line{r.left + px(9), r.top + px(4), r.right - (1 + audio + note) * step, y};
+    DrawText(dc, parts[1].c_str(), -1, &line, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    line.top = y;
+    line.bottom = r.bottom - px(4);
+    SelectObject(dc, small);
+    SetTextColor(dc, soft);
+    DrawText(dc, parts[0].c_str(), -1, &line, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    if (audio)
+        icon(dc, 304, r.right - 3 * step / 2, y, soft);
+    if (note)
+        icon(dc, 305, r.right - (audio ? 5 : 3) * step / 2, y, teal);
+    icon(dc, 301, r.right - step / 2, y, teal);
+    r.top = r.bottom - 1;
+    SetDCBrushColor(dc, pale);
+    FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+    RestoreDC(dc, saved);
+}
 void draw(const DRAWITEMSTRUCT &d) {
     using namespace Gdiplus;
     int id = d.CtlID, w = d.rcItem.right, h = d.rcItem.bottom;
@@ -53,16 +170,16 @@ void draw(const DRAWITEMSTRUCT &d) {
         a.SetFromCOLORREF(c);
         return a;
     };
-    if (id == 12) {
-        SetDCBrushColor(dc, RGB(231, 237, 240));
-        FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
-    }
     bool key = id >= 110 && id <= 121;
     bool primary = id == 122 || id == 124 || id == 301 || id == 412;
     bool disabled = d.itemState & ODS_DISABLED;
     bool active = (id == 125 && sip::muted) || (id == 126 && sip::recorder >= 0);
     COLORREF fg = key ? ink : teal, bg = key ? pale : white;
-    if (id == 123 || id == 125 || id == 126 || id == 302 || id == 413)
+    if (id == 22 || id == 415 || id == 418 || (id == 24 && pinned))
+        bg = mint;
+    if (id == 25 || (id == 24 && !pinned))
+        fg = soft;
+    if (id == 127 || id == 123 || id == 125 || id == 126 || id == 302 || id == 413)
         bg = mint;
     if (primary) {
         bg = id == 124 ? red : teal;
@@ -72,7 +189,7 @@ void draw(const DRAWITEMSTRUCT &d) {
         bg = RGB(255, 232, 233);
         fg = red;
     }
-    if (disabled) {
+    if (disabled && !active) {
         if (primary)
             bg = RGB(103, 148, 145);
         else
@@ -95,7 +212,7 @@ void draw(const DRAWITEMSTRUCT &d) {
         }
         if (id == 122) {
             SolidBrush handset(color(white));
-            g.TranslateTransform(float(w / 2 - px(25)), float(h / 2));
+            g.TranslateTransform(float(w / 2), float(h / 2));
             g.ScaleTransform(GetDpiForWindow(win) / 96.f, GetDpiForWindow(win) / 96.f);
             GraphicsPath phone;
             phone.AddBezier(-9, -7, -9, 0, 0, 9, 7, 9);
@@ -107,17 +224,16 @@ void draw(const DRAWITEMSTRUCT &d) {
             phone.AddLine(-1, -3, -4, -9);
             phone.CloseFigure();
             g.FillPath(&handset, &phone);
-            r.left = px(24);
         } else if (id == 11) {
             fg = registration == 200 ? teal : registration >= 300 ? red : soft;
             SolidBrush b(color(registration < 0 ? RGB(155, 169, 179) : fg));
-            g.FillEllipse(&b, px(3), h / 2 - px(4), px(8), px(8));
-            r.left = px(17);
+            r.left = px(12);
+            g.FillEllipse(&b, int(r.left) - px(12), h / 2 - px(3), px(7), px(7));
         } else if (id == 103 || id == 104) {
             unsigned level = id == 103 ? input : output;
-            int x = px(35), span = w - x;
+            int x = px(26), span = w - x;
             for (int i = 0; i < 18; i++) {
-                SolidBrush b(color(i * 255 < int(level * 18) ? (i >= 16 ? RGB(231, 147, 39) : teal)
+                SolidBrush b(color(i * 255 < int(level * 18) ? (id == 103 ? red : RGB(0, 100, 58))
                                                              : RGB(220, 229, 233)));
                 g.FillRectangle(&b, x + i * span / 18, h / 2 - px(4), max(1, span / 18 - px(2)), px(8));
             }
@@ -137,10 +253,23 @@ void draw(const DRAWITEMSTRUCT &d) {
                                                                          : textFont);
     SetTextColor(dc, fg);
     SetBkMode(dc, TRANSPARENT);
-    if (id != 101)
+    if (id == 10) {
+        DrawIconEx(dc, px(2), (h - px(22)) / 2, tray.hIcon, px(22), px(22), 0, nullptr, DI_NORMAL);
+        r.left = px(32);
+        SetTextColor(dc, ink);
+    }
+    if (id == 20) {
+        icon(dc, id, px(13), h / 2, teal);
+        r.left = px(29);
+    }
+    if (id == 103 || id == 104)
+        icon(dc, id, px(10), h / 2, soft);
+    else if (id == 22 || id == 24 || id == 25 || id == 123)
+        icon(dc, id, w / 2, h / 2, fg);
+    else if (id != 101 && id != 122)
         DrawText(dc, value(id).c_str(), -1, &r,
                  DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX |
-                     (id == 11 || id == 103 || id == 104 ? DT_LEFT : DT_CENTER));
+                     (id == 10 || id == 11 || id == 20 ? DT_LEFT : DT_CENTER));
     if ((d.itemState & ODS_FOCUS) && !(d.itemState & ODS_NOFOCUSRECT)) {
         InflateRect(&r, -px(5), -px(4));
         DrawFocusRect(dc, &r);
