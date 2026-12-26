@@ -120,6 +120,18 @@ inline OfferResult acceptOffer(int id, WPARAM token, wstring &caller) {
 }
 inline bool answer() { return respond(call, currentToken, 200); }
 inline bool reject() { return respond(call, currentToken, 486); }
+// PJSUA skips on_call_replace_request while the old call is hanging up.
+// Reject before dialog matching so no replacement can be auto-answered.
+inline pj_bool_t rejectReplacement(pjsip_rx_data *data) {
+    auto *msg = data->msg_info.msg;
+    const pj_str_t replaces = pj_str((char *)"Replaces");
+    if (msg->line.req.method.id != PJSIP_INVITE_METHOD ||
+        !pjsip_msg_find_hdr_by_name(msg, &replaces, nullptr))
+        return PJ_FALSE;
+    pjsip_endpt_respond_stateless(pjsua_get_pjsip_endpt(), data, PJSIP_SC_BUSY_HERE,
+                                  nullptr, nullptr, nullptr);
+    return PJ_TRUE;
+}
 inline bool start(HWND owner) {
     window = owner;
     if (pjsua_create() != PJ_SUCCESS)
@@ -130,9 +142,6 @@ inline bool start(HWND owner) {
     cfg.user_agent = pj_str((char *)"PlainSIP/0.4.0");
     cfg.cb.on_call_state = stateChanged;
     cfg.cb.on_incoming_call = incoming;
-    cfg.cb.on_call_replace_request = [](int, pjsip_rx_data *, int *code, pj_str_t *) {
-        *code = PJSIP_SC_BUSY_HERE;
-    };
     cfg.cb.on_call_transfer_request = [](int, const pj_str_t *, pjsip_status_code *code) {
         *code = PJSIP_SC_FORBIDDEN;
     };
@@ -151,7 +160,14 @@ inline bool start(HWND owner) {
     pjsua_transport_config udp;
     pjsua_transport_config_default(&udp);
     udp.port = 0;
+    static pjsip_module guard;
+    guard = {};
+    guard.name = pj_str((char *)"mod-no-replaces");
+    guard.id = -1;
+    guard.priority = PJSIP_MOD_PRIORITY_UA_PROXY_LAYER - 1;
+    guard.on_rx_request = rejectReplacement;
     if (pjsua_init(&cfg, &log, &media) != PJ_SUCCESS ||
+        pjsip_endpt_register_module(pjsua_get_pjsip_endpt(), &guard) != PJ_SUCCESS ||
         pjsua_transport_create(PJSIP_TRANSPORT_UDP, &udp, nullptr) != PJ_SUCCESS ||
         pjsua_start() != PJ_SUCCESS) {
         pjsua_destroy();

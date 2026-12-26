@@ -39,7 +39,7 @@ def header(message, name):
 
 
 callers = {"reject": "2001", "cancel": "2002", "answer": "2003", "busy": "2004",
-           "replace": "2005", "early": "2006", "short": "2007", "waiting": "2008"}
+           "replace": "2005", "early": "2006", "short": "2007", "waiting": "2008", "closing": "2009"}
 
 
 def incoming(name):
@@ -56,6 +56,11 @@ def incoming(name):
     if name == "replace":
         tag = re.search(r";tag=([^;\s]+)", header(calls["answer-response"], "To")).group(1)
         lines.insert(8, f"Replaces: answer@localhost;to-tag={tag};from-tag=answer")
+    if name == "closing":
+        bye = calls["pending-bye"]
+        tag = re.search(r";tag=([^;\s]+)", header(bye, "From")).group(1)
+        dialog = header(bye, "Call-ID").split(":", 1)[1].strip()
+        lines.insert(8, f"Replaces: {dialog};to-tag={tag};from-tag=peer")
     calls[name] = lines
     sip.sendto("\r\n".join(lines).encode(), address)
 
@@ -148,6 +153,18 @@ while time.monotonic() < deadline:
                     f"m=audio 15072 RTP/AVP 0 {payload}\r\na=rtpmap:0 PCMU/8000\r\n"
                     f"a=rtpmap:{payload} telephone-event/8000\r\na=fmtp:{payload} 0-16\r\n")
         response = "\r\n".join(["SIP/2.0 200 OK", *headers, f"Content-Length: {len(body)}", "", body])
+        if method == "BYE":
+            # Keep the original dialog hanging up until the replacement is rejected.
+            calls["pending-bye"] = message
+            incoming("closing")
+            sip.settimeout(3)
+            while True:
+                reply = sip.recv(65535).decode()
+                if reply.startswith("SIP/2.0") and header(reply, "Call-ID").endswith("closing@localhost"):
+                    assert reply.startswith("SIP/2.0 486"), reply
+                    request("closing", "ACK", reply)
+                    print("Replaces during BYE rejected", flush=True)
+                    break
         sip.sendto(response.encode(), address)
         if method == "INVITE":
             port = int(re.search(r"m=audio (\d+)", message).group(1))

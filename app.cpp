@@ -207,19 +207,31 @@ bool exists(const wstring &path) {
     auto a = GetFileAttributes(path.c_str());
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
-wstring uniqueTime() {
-    SYSTEMTIME t;
-    GetLocalTime(&t);
+wstring uniqueTime(const SYSTEMTIME &t) {
     wchar_t text[48];
     swprintf(text, 48, L"%04d%02d%02d-%02d%02d%02d-%03d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
              t.wSecond, t.wMilliseconds);
     wstring name = text;
     for (int n = 1;; n++) {
         auto path = basePath(name);
-        if (!exists(path + L".wav") && !exists(path + L".m4a") && !exists(path + L".txt"))
+        // A missed call has a history row even when no files exist.
+        bool used = false;
+        for (const auto &row : history) {
+            auto parts = split(row, L'\t');
+            if (parts.size() == 3 && parts[2] == name) {
+                used = true;
+                break;
+            }
+        }
+        if (!used && !exists(path + L".wav") && !exists(path + L".m4a") && !exists(path + L".txt"))
             return name;
         name = wstring(text) + L"-" + to_wstring(n);
     }
+}
+wstring uniqueTime() {
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    return uniqueTime(t);
 }
 bool saveNote() {
     KillTimer(win, 2);

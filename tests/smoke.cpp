@@ -208,6 +208,11 @@ void CALLBACK step(HWND, UINT, UINT_PTR, DWORD) {
             exit(23);
         if (!saveHistory({}) || !loadHistory() || !history.empty())
             exit(24);
+        SYSTEMTIME fixed = {2026, 12, 0, 27, 10, 11, 12, 123};
+        auto missed = uniqueTime(fixed);
+        history.push_back(L"未接来电\t2006\t" + missed);
+        if (uniqueTime(fixed) == missed) exit(69);
+        history.clear();
         refreshHistory();
         command(22, 0);
         if (!IsWindowVisible(item(303)))
