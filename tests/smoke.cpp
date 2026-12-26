@@ -74,6 +74,15 @@ bool incomingTests() {
             exit(54);
         if (sip::slot >= 0 || sip::recorder >= 0 || value(124) != L"拒接")
             exit(61);
+        updates::stage = updates::Stage::ready;
+        updates::show();
+        if (!IsWindowVisible(updates::panel)) exit(70);
+        SendDlgItemMessage(updates::panel, 502, BM_CLICK, 0, 0);
+        wchar_t status[128];
+        GetDlgItemText(updates::panel, 501, status, 128);
+        if (!wcsstr(status, L"通话") || updates::installer.ready) exit(71);
+        SendMessage(updates::panel, WM_CLOSE, 0, 0);
+        if (updates::stage != updates::Stage::idle || IsWindowVisible(updates::panel)) exit(72);
         peerCommand("waiting");
         break;
     case 3:

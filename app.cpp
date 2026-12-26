@@ -7,6 +7,7 @@
 #include <commctrl.h>
 #include <windowsx.h>
 #include "sip.h"
+#include "update.h"
 #include <sstream>
 #include <ctime>
 using namespace std;
@@ -567,7 +568,15 @@ void stopRinging() {
 #endif
     label(124, L"挂机");
 }
+namespace updates {
+HWND panel;
+bool resume;
+}
 void beginCall(const wstring &dest, bool inbound) {
+    if (updates::panel && IsWindowVisible(updates::panel)) {
+        ShowWindow(updates::panel, SW_HIDE);
+        updates::resume = true;
+    }
     incomingCall = ringing = inbound;
     rejected = false;
     callId = uniqueTime();
@@ -914,6 +923,111 @@ void shutdownPhone() {
     }
     DestroyWindow(win);
 }
+namespace updates {
+bool enabled, manual, background;
+future<update::Result> worker;
+update::Result result;
+update::Install installer;
+enum class Stage { idle, checking, available, downloading, ready };
+Stage stage = Stage::idle;
+wstring message;
+
+INT_PTR CALLBACK panelProc(HWND h, UINT msg, WPARAM w, LPARAM) {
+    if (msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(w) == IDCANCEL)) {
+        ShowWindow(h, SW_HIDE);
+        manual = background = false;
+        if (stage == Stage::available || stage == Stage::ready) {
+            result = {};
+            stage = Stage::idle;
+        }
+        return TRUE;
+    }
+    if (msg != WM_COMMAND || LOWORD(w) != 502) return FALSE;
+    if (sip::call != -1 || (sip::started && pjsua_call_get_count() != 0)) {
+        SetDlgItemText(h, 501, L"当前有通话，请在挂机后重试。");
+        return TRUE;
+    }
+    if (stage == Stage::available) {
+        try {
+            worker = async(launch::async, update::download, result.version);
+        } catch (const exception &) {
+            SetDlgItemText(h, 501, L"无法启动下载，请稍后重试。");
+            return TRUE;
+        }
+        stage = Stage::downloading;
+        manual = true;
+        message = L"正在下载并校验更新…";
+        SetDlgItemText(h, 501, message.c_str());
+        ShowWindow(GetDlgItem(h, 502), SW_HIDE);
+    } else if (stage == Stage::ready) {
+        if (!saveNote() || !installer.replace(result.data)) {
+            SetDlgItemText(h, 501, L"无法安装，请检查备注保存状态、目录权限和已有的 .new 或 .bak 文件。");
+            return TRUE;
+        }
+        shutdownPhone();
+    }
+    return TRUE;
+}
+void show() {
+    if (!panel)
+        panel = CreateDialog(GetModuleHandle(nullptr), MAKEINTRESOURCE(2), win, panelProc);
+    SetDlgItemText(panel, 501, message.c_str());
+    SetDlgItemText(panel, 502, stage == Stage::ready ? L"安装并重启" : L"下载更新");
+    ShowWindow(GetDlgItem(panel, 502), stage == Stage::available || stage == Stage::ready ? SW_SHOW : SW_HIDE);
+    ShowWindow(panel, manual ? SW_SHOW : SW_SHOWNOACTIVATE);
+    if (manual) SetForegroundWindow(panel);
+}
+void check(bool requested) {
+    if (sip::call != -1 || (!requested && (!enabled || stage != Stage::idle))) return;
+    manual = requested;
+    background = !requested;
+    if (stage == Stage::idle) {
+        stage = Stage::checking;
+        message = L"正在检查更新…";
+        try {
+            worker = async(launch::async, update::check);
+        } catch (const exception &) {
+            stage = Stage::idle;
+            message = L"无法启动检查，请稍后重试。";
+        }
+    }
+    if (requested) show();
+}
+void poll() {
+    if (sip::call != -1) return;
+    if (resume) {
+        resume = false;
+        show();
+    }
+    if (!worker.valid() || worker.wait_for(chrono::seconds(0)) != future_status::ready) return;
+    try {
+        result = worker.get();
+    } catch (const exception &) {
+        result = {};
+        result.error = L"更新失败，请稍后重试。";
+    }
+    stage = Stage::idle;
+    if (!result.error.empty()) {
+        message = result.error;
+        result = {};
+    } else if (result.version.empty()) {
+        message = wstring(L"已是最新版本 v") + update::current + L"。";
+    } else if (result.data.empty()) {
+        stage = Stage::available;
+        message = wstring(L"发现新版本 v") + result.version + L"。当前版本 v" +
+                  update::current + L"。\r\n从 GitHub 下载更新？";
+    } else {
+        stage = Stage::ready;
+        message = L"v" + result.version + L" 校验通过。安装将重启 PlainSIP，请先保存设置。";
+    }
+    if (manual || (background && enabled && stage == Stage::available)) {
+        show();
+    } else {
+        result = {};
+        stage = Stage::idle;
+    }
+}
+} // namespace updates
 INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
     if (taskbar && msg == taskbar) {
         addTray();
@@ -964,7 +1078,10 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
             ui::draw(*(DRAWITEMSTRUCT *)l);
         return TRUE;
     case WM_TIMER:
-        if (w == 4) {
+        if (w == 5) {
+            SetTimer(win, 5, sip::call == -1 ? 24 * 60 * 60 * 1000 : 60000, nullptr);
+            updates::check(false);
+        } else if (w == 4) {
             if (ringing)
                 ringOnce();
         } else if (w == 3) {
@@ -972,8 +1089,10 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
                 addTray();
         } else if (w == 2)
             saveNote();
-        else
+        else {
             tick();
+            updates::poll();
+        }
         break;
     case WM_COMMAND:
         command(LOWORD(w), HIWORD(w));
@@ -1024,6 +1143,8 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
             HMENU m = CreatePopupMenu();
             AppendMenu(m, MF_STRING, 1, L"打开 PlainSIP");
             AppendMenu(m, MF_STRING | (sip::call != -1 ? MF_GRAYED : 0), 3, L"设置");
+            AppendMenu(m, MF_STRING | (sip::call != -1 ? MF_GRAYED : 0), 4, L"检查更新");
+            AppendMenu(m, MF_STRING | (updates::enabled ? MF_CHECKED : 0), 5, L"自动检查更新");
             AppendMenu(m, MF_SEPARATOR, 0, nullptr);
             AppendMenu(m, MF_STRING, 2, L"退出");
             SetForegroundWindow(win);
@@ -1033,6 +1154,15 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
                 restore();
             if (choice == 3)
                 openSettings();
+            if (choice == 4)
+                updates::check(true);
+            if (choice == 5) {
+                if (save(L"AutoUpdate", updates::enabled ? L"0" : L"1")) {
+                    updates::enabled = !updates::enabled;
+                    if (updates::enabled) SetTimer(win, 5, 1000, nullptr);
+                    else KillTimer(win, 5);
+                } else warn(L"无法保存自动检查更新设置。");
+            }
             if (choice == 2 && (sip::call == -1 || confirm(L"挂断并退出？")))
                 shutdownPhone();
         }
@@ -1065,6 +1195,10 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int) {
     }
     if (!inTray || sip::account == -1 || wcscmp(args, L"/tray"))
         ShowWindow(win, SW_SHOW);
+#ifndef TEST_NULL_AUDIO
+    updates::enabled = load(L"AutoUpdate") != L"0";
+    if (updates::enabled) SetTimer(win, 5, 10000, nullptr);
+#endif
     MSG msg;
     while (GetMessage(&msg, nullptr, 0, 0) > 0) {
         if (page == 2 && msg.hwnd == item(300) && msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
@@ -1082,6 +1216,8 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int) {
                 warn(L"未能发送 DTMF。");
             continue;
         }
+        if (updates::panel && (msg.hwnd == updates::panel || IsChild(updates::panel, msg.hwnd)) &&
+            IsDialogMessage(updates::panel, &msg)) continue;
         if (!IsDialogMessage(win, &msg)) {
             TranslateMessage(&msg);
             DispatchMessage(&msg);
@@ -1092,5 +1228,6 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int) {
         CoUninitialize();
     Gdiplus::GdiplusShutdown(token);
     CloseHandle(mutex);
+    if (updates::installer.ready) updates::installer.restart();
     return 0;
 }

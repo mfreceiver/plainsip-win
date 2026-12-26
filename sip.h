@@ -5,6 +5,7 @@
 #include <pjsua-lib/pjsua.h>
 #include <pjsua-lib/pjsua_internal.h>
 #include "phone.h"
+#include "version.h"
 #include <atomic>
 #include <map>
 #include <mutex>
@@ -139,7 +140,7 @@ inline bool start(HWND owner) {
     pjsua_config cfg;
     pjsua_config_default(&cfg);
     cfg.max_calls = 2; // reserve a slot to reject an incoming INVITE
-    cfg.user_agent = pj_str((char *)"PlainSIP/0.4.0");
+    cfg.user_agent = pj_str((char *)"PlainSIP/" SIP_VERSION);
     cfg.cb.on_call_state = stateChanged;
     cfg.cb.on_incoming_call = incoming;
     cfg.cb.on_call_transfer_request = [](int, const pj_str_t *, pjsip_status_code *code) {
