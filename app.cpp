@@ -1,5 +1,6 @@
 #include <winsock2.h>
 #include <windows.h>
+#include <mmsystem.h>
 #include <shlobj.h>
 #include <vector>
 #include <future>
@@ -12,7 +13,7 @@ using namespace std;
 
 HWND win;
 NOTIFYICONDATA tray{};
-constexpr UINT trayEvent = WM_APP + 2;
+constexpr UINT trayEvent = WM_APP + 3;
 #ifdef TEST_NULL_AUDIO
 const wchar_t *key = L"Software\\PlainSIPTest", *runKey = L"Software\\PlainSIPTest\\Run";
 #else
@@ -22,6 +23,8 @@ const wchar_t *key = L"Software\\PlainSIP",
 wstring speedDial, folder, number, result;
 vector<wstring> history;
 bool connected = false, inTray = false;
+bool incomingCall = false, ringing = false, rejected = false;
+constexpr wchar_t unknownCaller[] = L"未知号码";
 int page = 0;
 UINT taskbar;
 ULONGLONG since;
@@ -118,7 +121,8 @@ bool parseHistory(const wstring &text) {
         if (row.empty())
             continue;
         auto fields = split(row, L'\t');
-        if (fields.size() < 2 || fields.size() > 3 || !phone::validDial(fields[1]) ||
+        if (fields.size() < 2 || fields.size() > 3 ||
+            (fields[1] != unknownCaller && !phone::validDial(fields[1])) ||
             row.find(L'\0') != wstring::npos)
             return false;
         rows.push_back(row);
@@ -185,7 +189,7 @@ bool startAtLogin(bool enabled) {
 }
 bool pinned = false, automatic = false, pendingRecord = false;
 bool editing = false, dirty = false;
-wstring callId, callStamp;
+wstring callId, callStamp, noteId;
 vector<future<void>> jobs;
 void convertRecording(wstring base);
 bool ensureFolder() {
@@ -221,7 +225,7 @@ bool saveNote() {
     KillTimer(win, 2);
     if (!dirty)
         return true;
-    auto path = basePath(callId) + L".txt";
+    auto path = basePath(noteId) + L".txt";
     auto text = value(128);
     bool ok = (text.empty() && !exists(path)) || (ensureFolder() && writeText(path, text));
     dirty = !ok;
@@ -282,7 +286,7 @@ void historyAction(int index, bool open) {
     if (sip::call != -1 || sip::status() != 200)
         return warn(L"请先注册并结束当前通话。");
     auto parts = split(history[index], L'\t');
-    if (parts.size() > 1)
+    if (parts.size() > 1 && phone::validDial(parts[1]))
         dial(parts[1]);
 }
 LRESULT CALLBACK listProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
@@ -328,8 +332,10 @@ void showActions() {
     bool retry = editing && !active;
     if (bool(GetWindowLong(item(22), GWL_STYLE) & WS_VISIBLE) != (page == 0 && !active))
         ShowWindow(item(22), page == 0 && !active ? SW_SHOW : SW_HIDE);
-    for (int id : {122, 123, 124, 127}) {
-        bool visible = page == 0 && (retry ? id == 127 : (id >= 124) == active);
+    for (int id : {122, 123, 124, 127, 130}) {
+        bool visible = page == 0 && (retry ? id == 127
+                                     : !active ? id == 122 || id == 123
+                                     : id == 124 || id == (ringing ? 130 : 127));
         if (bool(GetWindowLong(item(id), GWL_STYLE) & WS_VISIBLE) != visible)
             ShowWindow(item(id), visible ? SW_SHOW : SW_HIDE);
     }
@@ -406,10 +412,10 @@ void restoreFields() {
     send(416, HKM_SETHOTKEY, speedKey);
     updateSpeedButtons();
 }
-void showPage(int next) {
-    if (editing && !saveNote())
+void showPage(int next, bool interrupted = false) {
+    if (editing && !interrupted && !saveNote())
         return;
-    if (page == 3 && next != 3)
+    if (page == 3 && next != 3 && !interrupted)
         restoreFields();
     page = next;
     ShowWindow(item(20), page ? SW_SHOW : SW_HIDE);
@@ -491,10 +497,10 @@ void tick() {
         send(100, EM_SETREADONLY, active);
     if (active) {
         pjsua_call_info info;
-        if (pjsua_call_get_info(sip::call, &info) == PJ_SUCCESS) {
-            if (!sip::mediaState(info)) {
+        if (sip::callInfo(info)) {
+            if (!ringing && !rejected && !sip::mediaState(info)) {
                 result = L"音频或录音连接失败，已挂断";
-                pjsua_call_hangup(sip::call, 0, nullptr, nullptr);
+                sip::hangup();
                 label(102, result);
                 return;
             }
@@ -509,7 +515,7 @@ void tick() {
                         return;
                 }
                 result = (sip::slot < 0 ? L"等待音频  " : L"通话中  ") + duration();
-            } else if (info.state == PJSIP_INV_STATE_EARLY)
+            } else if (!incomingCall && info.state == PJSIP_INV_STATE_EARLY)
                 result = L"正在振铃…";
         }
     }
@@ -531,6 +537,47 @@ void tick() {
         }
     }
 }
+void ringOnce() {
+#ifndef TEST_NULL_AUDIO
+    PlaySound(L"SystemAsterisk", nullptr, SND_ALIAS | SND_ASYNC);
+#endif
+}
+void stopRinging() {
+    if (!ringing)
+        return;
+    ringing = false;
+    KillTimer(win, 4);
+#ifndef TEST_NULL_AUDIO
+    PlaySound(nullptr, nullptr, 0);
+#endif
+    label(124, L"挂机");
+}
+void beginCall(const wstring &dest, bool inbound) {
+    incomingCall = ringing = inbound;
+    rejected = false;
+    callId = uniqueTime();
+    callStamp = stamp(L"%m-%d %H:%M");
+    // A failed write from a previous call must not block an incoming call
+    // or attach the unsaved text to the new caller.
+    if (saveNote()) {
+        noteId = callId;
+        label(128, L"");
+        dirty = false;
+        label(129, L"通话备注 · 自动保存");
+    }
+    EnableWindow(item(127), noteId == callId);
+    pendingRecord = automatic;
+    number = dest;
+    result = inbound ? L"来电" : L"正在呼叫…";
+    label(100, dest);
+    if (inbound) {
+        label(124, L"拒接");
+        ringOnce();
+        SetTimer(win, 4, 2500, nullptr);
+    }
+    showPage(0, inbound);
+    tick();
+}
 void dial(wstring dest) {
     if (sip::call != -1)
         return;
@@ -540,26 +587,24 @@ void dial(wstring dest) {
         return warn(L"上次备注尚未保存，请先复制或保存备注。");
     if (!sip::dial(dest))
         return warn(L"呼叫失败，请检查注册和音频设备。");
-    callId = uniqueTime();
-    callStamp = stamp(L"%m-%d %H:%M");
-    label(128, L"");
-    dirty = false;
-    label(129, L"通话备注 · 自动保存");
-    pendingRecord = automatic;
-    number = dest;
-    result = L"正在呼叫…";
-    label(100, dest);
-    showPage(0);
-    tick();
+    beginCall(dest, false);
 }
 void finish(int code) {
-    wstring summary = connected ? L"通话结束  " + duration() : L"未接通  " + to_wstring(code);
+    stopRinging();
+    wstring summary;
+    if (connected)
+        summary = (incomingCall ? L"来电通话  " : L"通话结束  ") + duration();
+    else if (incomingCall)
+        summary = rejected ? L"已拒接" : L"未接来电";
+    else
+        summary = L"未接通  " + to_wstring(code);
+    incomingCall = rejected = false;
     bool recorded = sip::recorder != -1;
     sip::reset();
     connected = false;
-    if (saveNote())
-        editNote(false);
-    else
+    EnableWindow(item(127), TRUE);
+    editNote(!saveNote());
+    if (editing)
         label(127, L"重试保存");
     wstring row = callStamp + L"    " + summary + L"\t" + number + L"\t" + callId;
     if (recorded) {
@@ -584,6 +629,8 @@ void finish(int code) {
     tick();
 }
 void command(int id, int event) {
+    if (ringing && ((id >= 110 && id <= 123) || id == 127 || id == 22))
+        return;
     if (id == 20 || id == 22)
         return showPage(id - 20);
     if (id >= 110 && id <= 121) {
@@ -642,9 +689,24 @@ void command(int id, int event) {
             return warn(L"请右键点击托盘图标，进入设置并保存快速拨号号码。");
         dial(speedDial);
         break;
+    case 130:
+        if (ringing) {
+            if (!sip::answer())
+                return warn(L"接听失败，请检查通话状态和音频设备。");
+            stopRinging();
+            result = L"正在接通…";
+            tick();
+        }
+        break;
     case 124:
-        if (sip::call != -1)
-            pjsua_call_hangup(sip::call, 0, nullptr, nullptr);
+        if (ringing) {
+            if (!sip::reject())
+                return warn(L"拒接失败，请检查通话状态。");
+            rejected = true;
+            stopRinging();
+            tick();
+        } else if (sip::call != -1)
+            sip::hangup();
         break;
     case 103:
     case 104:
@@ -884,7 +946,10 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
             ui::draw(*(DRAWITEMSTRUCT *)l);
         return TRUE;
     case WM_TIMER:
-        if (w == 3) {
+        if (w == 4) {
+            if (ringing)
+                ringOnce();
+        } else if (w == 3) {
             if (!inTray)
                 addTray();
         } else if (w == 2)
@@ -895,8 +960,16 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
     case WM_COMMAND:
         command(LOWORD(w), HIWORD(w));
         break;
+    case sip::offered: {
+        wstring caller;
+        if (sip::acceptOffer((int)l, w, caller)) {
+            beginCall(caller.empty() ? unknownCaller : caller, true);
+            restore();
+        }
+        return TRUE;
+    }
     case sip::ended:
-        if (sip::call == (int)w)
+        if (w && w == sip::currentToken)
             finish((int)l);
         break;
     case WM_CLOSE:

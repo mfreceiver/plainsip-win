@@ -15,10 +15,129 @@ bool routed(int from, int to) {
             return true;
     return false;
 }
+// The control socket makes each incoming scenario independent of timer timing.
+SOCKET peer = INVALID_SOCKET;
+void peerCommand(const char *text) {
+    if (peer == INVALID_SOCKET) {
+        peer = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (peer == INVALID_SOCKET)
+            exit(50);
+        u_long nonblocking = 1;
+        ioctlsocket(peer, FIONBIO, &nonblocking);
+    }
+    sockaddr_in dest{};
+    dest.sin_family = AF_INET;
+    dest.sin_port = htons(15071);
+    dest.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (sendto(peer, text, (int)strlen(text), 0, (sockaddr *)&dest, sizeof(dest)) < 0)
+        exit(51);
+}
+bool peerEvent(const char *expected) {
+    char buf[128];
+    int n = recv(peer, buf, sizeof(buf) - 1, 0);
+    if (n < 0) {
+        if (WSAGetLastError() == WSAEWOULDBLOCK)
+            return false;
+        exit(52);
+    }
+    buf[n] = 0;
+    if (strcmp(buf, expected)) {
+        printf("unexpected PBX event: %s, expected %s\n", buf, expected);
+        exit(53);
+    }
+    return true;
+}
+bool incomingTests() {
+    static int stage = 0;
+    switch (stage) {
+    case 0:
+        if (sip::status() != 200) return false;
+        ShowWindow(win, SW_HIDE);
+        peerCommand("reject");
+        break;
+    case 1:
+        if (!peerEvent("reject:180")) return false;
+        break;
+    case 2:
+        if (!ringing || number != L"2001") return false;
+        if (!IsWindowVisible(win) || !IsWindowVisible(item(130)) || !IsWindowVisible(item(124)))
+            exit(54);
+        if (sip::slot >= 0 || sip::recorder >= 0 || value(124) != L"拒接")
+            exit(61);
+        send(124, BM_CLICK);
+        break;
+    case 3:
+        if (!peerEvent("reject:486")) return false;
+        break;
+    case 4:
+        if (sip::call != -1 || history.empty()) return false;
+        if (history.front().find(L"已拒接") == wstring::npos ||
+            split(history.front(), L'\t').at(1) != L"2001") exit(55);
+        peerCommand("cancel");
+        break;
+    case 5:
+        if (!peerEvent("cancel:180")) return false;
+        break;
+    case 6:
+        if (!ringing || number != L"2002") return false;
+        peerCommand("send-cancel");
+        break;
+    case 7:
+        if (!peerEvent("cancel:487")) return false;
+        break;
+    case 8:
+        if (sip::call != -1 || history.size() < 2) return false;
+        if (history.front().find(L"未接来电") == wstring::npos ||
+            split(history.front(), L'\t').at(1) != L"2002") exit(56);
+        peerCommand("answer");
+        break;
+    case 9:
+        if (!peerEvent("answer:180")) return false;
+        break;
+    case 10:
+        if (!ringing || number != L"2003") return false;
+        send(130, BM_CLICK);
+        break;
+    case 11:
+        if (!peerEvent("answer:200")) return false;
+        break;
+    case 12:
+        if (!connected || sip::slot < 0) return false;
+        if (ringing || !routed(0, sip::slot) || !routed(sip::slot, 0)) exit(57);
+        if ((sip::recorder >= 0) != automatic)
+            exit(62);
+        command(127, 0);
+        send(128, EM_REPLACESEL, TRUE, (LPARAM)L"来电备注");
+        command(127, 0);
+        peerCommand("busy");
+        break;
+    case 13:
+        if (!peerEvent("busy:486")) return false;
+        if (!connected || number != L"2003" || history.size() != 2) exit(58);
+        peerCommand("bye");
+        break;
+    case 14:
+        if (!peerEvent("bye:200")) return false;
+        break;
+    case 15:
+        if (sip::call != -1 || history.size() < 3 || !jobs.empty()) return false;
+        if (history.front().find(L"来电通话") == wstring::npos ||
+            split(history.front(), L'\t').at(1) != L"2003") exit(59);
+        if (audioFor(history.front()).empty() != notesOnly || noteFor(history.front()).empty() ||
+            !loadHistory() || history.size() != 3)
+            exit(63);
+        if (!saveHistory({}) || !loadHistory() || !history.empty()) exit(60);
+        refreshHistory();
+        closesocket(peer);
+        return true;
+    }
+    ++stage;
+    return false;
+}
 void CALLBACK step(HWND, UINT, UINT_PTR, DWORD) {
     static bool sawDot = false, sawGap = false;
     static int phase = 0, attempts = 0;
-    if (++attempts > 100) {
+    if (++attempts > 180) {
         printf("timeout phase=%d status=%d call=%d\n", phase, sip::status(), sip::call);
         exit(1);
     }
@@ -90,8 +209,9 @@ void CALLBACK step(HWND, UINT, UINT_PTR, DWORD) {
         break;
     }
     case 1: {
-        if (sip::status() != 200)
+        if (!incomingTests())
             return;
+        openSettings();
         label(402, L"");
         WORD chord = MAKEWORD(VK_F8, HOTKEYF_CONTROL | HOTKEYF_ALT);
         send(416, HKM_SETHOTKEY, chord);

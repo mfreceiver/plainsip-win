@@ -1,9 +1,25 @@
 """Loopback-only SIP smoke peer. Run before smoke.exe."""
 import re
+import select
 import socket
-import time
 import struct
 import threading
+import time
+
+sip = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sip.bind(("127.0.0.1", 15070))
+control = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+control.bind(("127.0.0.1", 15071))
+rtp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+rtp.bind(("127.0.0.1", 15072))
+rtp.settimeout(1)
+methods = []
+calls = {}
+client = None
+address = None
+payload = None
+seen = set()
+finished = set()
 
 
 def audio(port):
@@ -14,75 +30,122 @@ def audio(port):
         time.sleep(0.02)
 
 
-def check_incoming(address):
+def notify(message):
+    control.sendto(message.encode(), client)
+
+
+def header(message, name):
+    return next(line for line in message.split("\r\n") if line.lower().startswith(name.lower() + ":"))
+
+
+def incoming(name):
     dest = f"sip:1001@127.0.0.1:{address[1]}"
+    body = ("v=0\r\no=peer 1 1 IN IP4 127.0.0.1\r\ns=test\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"
+            "m=audio 15072 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n")
+    caller = {"reject": "2001", "cancel": "2002", "answer": "2003", "busy": "2004"}[name]
     lines = [f"INVITE {dest} SIP/2.0",
-             "Via: SIP/2.0/UDP 127.0.0.1:15070;branch=z9hG4bK-incoming",
-             "From: <sip:other@127.0.0.1>;tag=inbound",
-             f"To: <{dest}>", "Call-ID: inbound@localhost", "CSeq: 1 INVITE",
-             "Max-Forwards: 70", "Contact: <sip:other@127.0.0.1:15070>",
-             "Content-Length: 0", "", ""]
+             f"Via: SIP/2.0/UDP 127.0.0.1:15070;branch=z9hG4bK-{name}",
+             f"From: <sip:{caller}@127.0.0.1>;tag={name}", f"To: <{dest}>",
+             f"Call-ID: {name}@localhost", "CSeq: 1 INVITE", "Max-Forwards: 70",
+             "Contact: <sip:peer@127.0.0.1:15070>", "Content-Type: application/sdp",
+             f"Content-Length: {len(body)}", "", body]
+    calls[name] = lines
     sip.sendto("\r\n".join(lines).encode(), address)
-    reply = sip.recv(65535).decode()
-    while reply.startswith("SIP/2.0 1"):
-        reply = sip.recv(65535).decode()
-    assert reply.startswith("SIP/2.0 486"), reply.splitlines()[0]
-    lines[0] = f"ACK {dest} SIP/2.0"
-    lines[3] = next(line for line in reply.splitlines() if line.startswith("To:"))
-    lines[5] = "CSeq: 1 ACK"
-    sip.sendto("\r\n".join(lines).encode(), address)
-    print("incoming 486 OK", flush=True)
 
 
-sip = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sip.bind(("127.0.0.1", 15070))
-sip.settimeout(20)
-rtp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-rtp.bind(("127.0.0.1", 15072))
-rtp.settimeout(1)
-methods = []
-while True:
-    data, address = sip.recvfrom(65535)
-    request = data.decode()
-    method = request.split()[0]
-    methods.append(method)
-    print(request.splitlines()[0], flush=True)
-    if method == "ACK":
-        continue
-    headers = [line for line in request.split("\r\n") if line.lower().startswith(
-        ("via:", "from:", "to:", "call-id:", "cseq:", "contact:"))]
-    headers = [line + ";tag=peer" if line.lower().startswith("to:") and ";tag=" not in line else line for line in headers]
-    if method == "REGISTER" and "Authorization: Digest" not in request:
-        challenge = ["SIP/2.0 401 Unauthorized", *headers,
-                     'WWW-Authenticate: Digest realm="local", nonce="test-nonce", algorithm=MD5',
-                     "Content-Length: 0", "", ""]
-        sip.sendto("\r\n".join(challenge).encode(), address)
-        continue
-    body = ""
-    if method == "INVITE":
-        assert re.match(r"INVITE sip:\*8(?:%23|#)@", request)
-        assert "m=video" not in request and "a=candidate" not in request
-        headers = [line for line in headers if not line.lower().startswith("contact:")]
-        headers += ["Contact: <sip:peer@127.0.0.1:15070>", "Content-Type: application/sdp"]
-        payload = re.search(r"a=rtpmap:(\d+) telephone-event/8000", request).group(1)
-        body = ("v=0\r\no=peer 1 1 IN IP4 127.0.0.1\r\ns=test\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"
-                f"m=audio 15072 RTP/AVP 0 {payload}\r\na=rtpmap:0 PCMU/8000\r\n"
-                f"a=rtpmap:{payload} telephone-event/8000\r\na=fmtp:{payload} 0-16\r\n")
-    response = "\r\n".join(["SIP/2.0 200 OK", *headers, f"Content-Length: {len(body)}", "", body])
-    sip.sendto(response.encode(), address)
-    if method == "REGISTER":
-        check_incoming(address)
-    if method == "INVITE":
-        port = int(re.search(r"m=audio (\d+)", request).group(1))
-        threading.Thread(target=audio, args=(port,)).start()
-    if method == "BYE":
-        assert methods[:4] == ["REGISTER", "REGISTER", "INVITE", "ACK"]
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
-            packet = rtp.recv(2048)
-            if packet[1] & 127 == int(payload) and packet[12] == 5:
-                print("DTMF 5 OK")
-                break
-        else:
+def request(name, method, response=None):
+    lines = calls[name][:]
+    lines[0] = lines[0].replace("INVITE", method, 1)
+    lines[5] = f"CSeq: {2 if method == 'BYE' else 1} {method}"
+    if response:
+        lines[3] = header(response, "To")
+    if method == "BYE" or (method == "ACK" and response.startswith("SIP/2.0 200")):
+        lines[1] = f"Via: SIP/2.0/UDP 127.0.0.1:15070;branch=z9hG4bK-{name}-{method}"
+    lines = [line for line in lines[:8] if not line.startswith("Content-Type:")]
+    lines += ["Content-Length: 0", "", ""]
+    sip.sendto("\r\n".join(lines).encode(), address)
+
+
+deadline = time.monotonic() + 90
+while time.monotonic() < deadline:
+    ready, _, _ = select.select([sip, control], [], [], 1)
+    for sock in ready:
+        data, peer = sock.recvfrom(65535)
+        message = data.decode()
+        if sock is control:
+            client = peer
+            if message in ("reject", "cancel", "answer", "busy"):
+                incoming(message)
+            elif message == "send-cancel":
+                request("cancel", "CANCEL")
+            elif message == "bye":
+                request("answer", "BYE", calls["answer-response"])
+            continue
+        print(message.splitlines()[0], flush=True)
+        if message.startswith("SIP/2.0"):
+            name = header(message, "Call-ID").split(":", 1)[1].strip().split("@")[0]
+            code = int(message.split()[1])
+            cseq = header(message, "CSeq").split()[-1]
+            if name not in calls:
+                continue
+            if code == 180 and cseq == "INVITE" and name not in seen:
+                seen.add(name)
+                notify(name + ":180")
+            if code >= 200 and cseq == "INVITE":
+                expected = {"reject": 486, "cancel": 487, "answer": 200, "busy": 486}[name]
+                assert code == expected, (name, code)
+                if name != "busy":
+                    assert name in seen, (name, "missing 180")
+                request(name, "ACK", message)
+                if name == "answer" and name not in finished:
+                    calls["answer-response"] = message
+                    port = int(re.search(r"m=audio (\d+)", message).group(1))
+                    threading.Thread(target=audio, args=(port,), daemon=True).start()
+                if name not in finished:
+                    finished.add(name)
+                    notify(name + ":" + str(code))
+            elif name == "answer" and cseq == "BYE" and code == 200:
+                notify("bye:200")
+            continue
+        address = peer
+        method = message.split()[0]
+        methods.append(method)
+        if method == "ACK":
+            continue
+        headers = [line for line in message.split("\r\n") if line.lower().startswith(
+            ("via:", "from:", "to:", "call-id:", "cseq:", "contact:"))]
+        headers = [line + ";tag=peer" if line.lower().startswith("to:") and ";tag=" not in line else line for line in headers]
+        if method == "REGISTER" and "Authorization: Digest" not in message:
+            response = ["SIP/2.0 401 Unauthorized", *headers,
+                        'WWW-Authenticate: Digest realm="local", nonce="test-nonce", algorithm=MD5',
+                        "Content-Length: 0", "", ""]
+            sip.sendto("\r\n".join(response).encode(), address)
+            continue
+        body = ""
+        if method == "INVITE":
+            assert re.match(r"INVITE sip:\*8(?:%23|#)@", message)
+            assert "m=video" not in message and "a=candidate" not in message
+            headers = [line for line in headers if not line.lower().startswith("contact:")]
+            headers += ["Contact: <sip:peer@127.0.0.1:15070>", "Content-Type: application/sdp"]
+            payload = re.search(r"a=rtpmap:(\d+) telephone-event/8000", message).group(1)
+            body = ("v=0\r\no=peer 1 1 IN IP4 127.0.0.1\r\ns=test\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"
+                    f"m=audio 15072 RTP/AVP 0 {payload}\r\na=rtpmap:0 PCMU/8000\r\n"
+                    f"a=rtpmap:{payload} telephone-event/8000\r\na=fmtp:{payload} 0-16\r\n")
+        response = "\r\n".join(["SIP/2.0 200 OK", *headers, f"Content-Length: {len(body)}", "", body])
+        sip.sendto(response.encode(), address)
+        if method == "INVITE":
+            port = int(re.search(r"m=audio (\d+)", message).group(1))
+            threading.Thread(target=audio, args=(port,), daemon=True).start()
+        if method == "BYE":
+            assert methods[:4] == ["REGISTER", "REGISTER", "INVITE", "ACK"], methods
+            end = time.monotonic() + 2
+            while time.monotonic() < end:
+                try:
+                    packet = rtp.recv(2048)
+                except socket.timeout:
+                    continue
+                if packet[1] & 127 == int(payload) and packet[12] == 5:
+                    print("DTMF 5 OK", flush=True)
+                    raise SystemExit(0)
             raise AssertionError("No DTMF")
-        break
+raise AssertionError("PBX timed out")

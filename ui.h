@@ -156,7 +156,8 @@ void drawRow(const DRAWITEMSTRUCT &d) {
         icon(dc, 304, r.right - 3 * step / 2, y, soft);
     if (note)
         icon(dc, 305, r.right - (audio ? 5 : 3) * step / 2, y, teal);
-    icon(dc, 301, r.right - step / 2, y, teal);
+    if (phone::validDial(parts[1]))
+        icon(dc, 301, r.right - step / 2, y, teal);
     r.top = r.bottom - 1;
     SetDCBrushColor(dc, pale);
     FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
@@ -177,7 +178,7 @@ void draw(const DRAWITEMSTRUCT &d) {
         return a;
     };
     bool key = id >= 110 && id <= 121;
-    bool primary = id == 122 || id == 124 || id == 301 || id == 412;
+    bool primary = id == 122 || id == 124 || id == 130 || id == 301 || id == 412;
     bool disabled = d.itemState & ODS_DISABLED;
     bool active = silenced(id);
     COLORREF fg = key ? ink : teal, bg = key ? pale : white;

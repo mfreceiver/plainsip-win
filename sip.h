@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <pjsua-lib/pjsua.h>
+#include <pjsua-lib/pjsua_internal.h>
 #include "phone.h"
+#include <atomic>
 
 namespace sip {
 using std::string;
@@ -19,21 +21,80 @@ inline pj_str_t str(string &value) {
 }
 
 constexpr UINT ended = WM_APP + 1;
+constexpr UINT offered = WM_APP + 2;
 inline HWND window;
 inline int account = -1, call = -1, recorder = -1, slot = -1;
 inline bool muted = false, speakerMuted = false, started = false;
 inline wstring remote;
 
-// PJSUA workers only notify the UI. All outgoing call state belongs to the UI thread.
+// Each call owns a unique opaque user_data value. A queued UI message can
+// outlive a PJSUA slot, even when two invitations use the same SIP Call-ID.
+inline std::atomic<WPARAM> nextToken{1};
+inline WPARAM currentToken = 0; // UI thread only
 inline void stateChanged(int id, pjsip_event *) {
     pjsua_call_info info;
-    if (pjsua_call_get_info(id, &info) == PJ_SUCCESS && info.role == PJSIP_ROLE_UAC &&
-        info.state == PJSIP_INV_STATE_DISCONNECTED)
-        PostMessage(window, ended, id, info.last_status);
+    if (pjsua_call_get_info(id, &info) == PJ_SUCCESS && info.state == PJSIP_INV_STATE_DISCONNECTED)
+        PostMessage(window, ended, reinterpret_cast<WPARAM>(pjsua_call_get_user_data(id)), info.last_status);
 }
 inline void incoming(int, int id, pjsip_rx_data *) {
-    pjsua_call_answer(id, 486, nullptr, nullptr);
+    WPARAM token = nextToken++;
+    if (pjsua_call_set_user_data(id, reinterpret_cast<void *>(token)) != PJ_SUCCESS ||
+        !PostMessage(window, offered, token, id))
+        pjsua_call_answer(id, 486, nullptr, nullptr);
 }
+
+// PJSUA 2.16's dialog lock keeps a slot from being recycled between checking
+// its token and responding to an invitation or hanging up.
+template <typename Action> bool withCall(int id, WPARAM token, Action action) {
+    if (!token || id < 0 || id >= (int)pjsua_call_get_max_count())
+        return false;
+    pjsua_call *line;
+    pjsip_dialog *dialog;
+    if (acquire_call("PlainSIP", id, &line, &dialog) != PJ_SUCCESS)
+        return false;
+    bool ok = reinterpret_cast<WPARAM>(line->user_data) == token && action(dialog);
+    pjsip_dlg_dec_lock(dialog);
+    return ok;
+}
+inline bool callInfo(pjsua_call_info &info) {
+    return withCall(call, currentToken, [&](pjsip_dialog *) { return pjsua_call_get_info(call, &info) == PJ_SUCCESS; });
+}
+inline void hangup() {
+    withCall(call, currentToken, [](pjsip_dialog *) { return pjsua_call_hangup(call, 0, nullptr, nullptr) == PJ_SUCCESS; });
+}
+inline bool respond(int id, WPARAM token, unsigned code, wstring *caller = nullptr) {
+    return withCall(id, token, [&](pjsip_dialog *dialog) {
+        pjsua_call_info info;
+        if (pjsua_call_get_info(id, &info) != PJ_SUCCESS || info.role != PJSIP_ROLE_UAS ||
+            (info.state != PJSIP_INV_STATE_INCOMING && info.state != PJSIP_INV_STATE_EARLY))
+            return false;
+        if (caller) {
+            // Only the URI user is eligible for redial. Ignore untrusted display names.
+            auto *uri = (pjsip_uri *)pjsip_uri_get_uri(dialog->remote.info->uri);
+            if (PJSIP_URI_SCHEME_IS_SIP(uri) || PJSIP_URI_SCHEME_IS_SIPS(uri)) {
+                auto user = ((pjsip_sip_uri *)uri)->user;
+                if (user.ptr && user.slen > 0 && user.slen <= 64)
+                    caller->assign(user.ptr, user.ptr + user.slen);
+                if (!phone::validDial(*caller))
+                    caller->clear();
+            }
+        }
+        return pjsua_call_answer(id, code, nullptr, nullptr) == PJ_SUCCESS;
+    });
+}
+inline bool acceptOffer(int id, WPARAM token, wstring &caller) {
+    if (call != -1) {
+        respond(id, token, 486);
+        return false;
+    }
+    if (!respond(id, token, 180, &caller))
+        return false;
+    call = id;
+    currentToken = token;
+    return true;
+}
+inline bool answer() { return respond(call, currentToken, 200); }
+inline bool reject() { return respond(call, currentToken, 486); }
 inline bool start(HWND owner) {
     window = owner;
     if (pjsua_create() != PJ_SUCCESS)
@@ -41,7 +102,7 @@ inline bool start(HWND owner) {
     pjsua_config cfg;
     pjsua_config_default(&cfg);
     cfg.max_calls = 2; // reserve a slot to reject an incoming INVITE
-    cfg.user_agent = pj_str((char *)"PlainSIP/0.3.0");
+    cfg.user_agent = pj_str((char *)"PlainSIP/0.4.0");
     cfg.cb.on_call_state = stateChanged;
     cfg.cb.on_incoming_call = incoming;
     cfg.cb.on_call_transfer_request = [](int, const pj_str_t *, pjsip_status_code *code) {
@@ -123,9 +184,12 @@ inline bool dial(const wstring &number) {
     settings.aud_cnt = 1;
     settings.vid_cnt = 0;
     int id = -1;
-    if (pjsua_call_make_call(account, &uri, &settings, nullptr, nullptr, &id) != PJ_SUCCESS)
+    WPARAM token = nextToken++;
+    if (pjsua_call_make_call(account, &uri, &settings, reinterpret_cast<void *>(token), nullptr, &id) !=
+        PJ_SUCCESS)
         return false;
     call = id;
+    currentToken = token;
     return true;
 }
 inline void stopRecording() {
@@ -201,6 +265,7 @@ inline bool tone(char digit) {
 inline void reset() {
     stopRecording();
     slot = call = -1;
+    currentToken = 0;
     muted = speakerMuted = false;
 }
 } // namespace sip
