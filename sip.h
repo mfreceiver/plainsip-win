@@ -6,6 +6,8 @@
 #include <pjsua-lib/pjsua_internal.h>
 #include "phone.h"
 #include <atomic>
+#include <map>
+#include <mutex>
 
 namespace sip {
 using std::string;
@@ -22,6 +24,7 @@ inline pj_str_t str(string &value) {
 
 constexpr UINT ended = WM_APP + 1;
 constexpr UINT offered = WM_APP + 2;
+constexpr UINT confirmed = WM_APP + 4;
 inline HWND window;
 inline int account = -1, call = -1, recorder = -1, slot = -1;
 inline bool muted = false, speakerMuted = false, started = false;
@@ -33,14 +36,39 @@ inline std::atomic<WPARAM> nextToken{1};
 inline WPARAM currentToken = 0; // UI thread only
 inline void stateChanged(int id, pjsip_event *) {
     pjsua_call_info info;
-    if (pjsua_call_get_info(id, &info) == PJ_SUCCESS && info.state == PJSIP_INV_STATE_DISCONNECTED)
-        PostMessage(window, ended, reinterpret_cast<WPARAM>(pjsua_call_get_user_data(id)), info.last_status);
+    if (pjsua_call_get_info(id, &info) != PJ_SUCCESS)
+        return;
+    auto token = reinterpret_cast<WPARAM>(pjsua_call_get_user_data(id));
+    if (info.state == PJSIP_INV_STATE_CONFIRMED)
+        PostMessage(window, confirmed, token, GetTickCount64());
+    if (info.state == PJSIP_INV_STATE_DISCONNECTED)
+        PostMessage(window, ended, token, info.last_status);
 }
-inline void incoming(int, int id, pjsip_rx_data *) {
+
+// A CANCEL can release the dialog before the UI even sees the offer. Snapshot
+// the caller while the INVITE is valid, without retaining any PJSIP pointers.
+inline std::mutex offerMutex;
+inline std::map<WPARAM, wstring> pendingOffers;
+inline wstring callerNumber(pjsip_rx_data *data) {
+    auto *uri = (pjsip_uri *)pjsip_uri_get_uri(data->msg_info.from->uri);
+    if (!PJSIP_URI_SCHEME_IS_SIP(uri) && !PJSIP_URI_SCHEME_IS_SIPS(uri))
+        return {};
+    auto user = ((pjsip_sip_uri *)uri)->user;
+    if (!user.ptr || user.slen <= 0 || user.slen > 64)
+        return {};
+    wstring number(user.ptr, user.ptr + user.slen);
+    return phone::validDial(number) ? number : wstring{};
+}
+inline void incoming(int, int id, pjsip_rx_data *data) {
     WPARAM token = nextToken++;
-    if (pjsua_call_set_user_data(id, reinterpret_cast<void *>(token)) != PJ_SUCCESS ||
-        !PostMessage(window, offered, token, id))
-        pjsua_call_answer(id, 486, nullptr, nullptr);
+    if (pjsua_call_set_user_data(id, reinterpret_cast<void *>(token)) == PJ_SUCCESS) {
+        std::lock_guard<std::mutex> lock(offerMutex);
+        pendingOffers.emplace(token, callerNumber(data));
+        if (PostMessage(window, offered, token, id))
+            return;
+        pendingOffers.erase(token);
+    }
+    pjsua_call_answer(id, 486, nullptr, nullptr);
 }
 
 // PJSUA 2.16's dialog lock keeps a slot from being recycled between checking
@@ -52,46 +80,43 @@ template <typename Action> bool withCall(int id, WPARAM token, Action action) {
     pjsip_dialog *dialog;
     if (acquire_call("PlainSIP", id, &line, &dialog) != PJ_SUCCESS)
         return false;
-    bool ok = reinterpret_cast<WPARAM>(line->user_data) == token && action(dialog);
+    bool ok = reinterpret_cast<WPARAM>(line->user_data) == token && action();
     pjsip_dlg_dec_lock(dialog);
     return ok;
 }
 inline bool callInfo(pjsua_call_info &info) {
-    return withCall(call, currentToken, [&](pjsip_dialog *) { return pjsua_call_get_info(call, &info) == PJ_SUCCESS; });
+    return withCall(call, currentToken, [&]() { return pjsua_call_get_info(call, &info) == PJ_SUCCESS; });
 }
 inline void hangup() {
-    withCall(call, currentToken, [](pjsip_dialog *) { return pjsua_call_hangup(call, 0, nullptr, nullptr) == PJ_SUCCESS; });
+    withCall(call, currentToken, []() { return pjsua_call_hangup(call, 0, nullptr, nullptr) == PJ_SUCCESS; });
 }
-inline bool respond(int id, WPARAM token, unsigned code, wstring *caller = nullptr) {
-    return withCall(id, token, [&](pjsip_dialog *dialog) {
+inline bool respond(int id, WPARAM token, unsigned code) {
+    return withCall(id, token, [&]() {
         pjsua_call_info info;
         if (pjsua_call_get_info(id, &info) != PJ_SUCCESS || info.role != PJSIP_ROLE_UAS ||
             (info.state != PJSIP_INV_STATE_INCOMING && info.state != PJSIP_INV_STATE_EARLY))
             return false;
-        if (caller) {
-            // Only the URI user is eligible for redial. Ignore untrusted display names.
-            auto *uri = (pjsip_uri *)pjsip_uri_get_uri(dialog->remote.info->uri);
-            if (PJSIP_URI_SCHEME_IS_SIP(uri) || PJSIP_URI_SCHEME_IS_SIPS(uri)) {
-                auto user = ((pjsip_sip_uri *)uri)->user;
-                if (user.ptr && user.slen > 0 && user.slen <= 64)
-                    caller->assign(user.ptr, user.ptr + user.slen);
-                if (!phone::validDial(*caller))
-                    caller->clear();
-            }
-        }
         return pjsua_call_answer(id, code, nullptr, nullptr) == PJ_SUCCESS;
     });
 }
-inline bool acceptOffer(int id, WPARAM token, wstring &caller) {
+enum class OfferResult { ignored, missed, ringing };
+inline OfferResult acceptOffer(int id, WPARAM token, wstring &caller) {
+    {
+        std::lock_guard<std::mutex> lock(offerMutex);
+        auto offer = pendingOffers.extract(token);
+        if (offer.empty())
+            return OfferResult::ignored;
+        caller = std::move(offer.mapped());
+    }
     if (call != -1) {
         respond(id, token, 486);
-        return false;
+        return OfferResult::ignored;
     }
-    if (!respond(id, token, 180, &caller))
-        return false;
+    if (!respond(id, token, 180))
+        return OfferResult::missed;
     call = id;
     currentToken = token;
-    return true;
+    return OfferResult::ringing;
 }
 inline bool answer() { return respond(call, currentToken, 200); }
 inline bool reject() { return respond(call, currentToken, 486); }
@@ -105,6 +130,9 @@ inline bool start(HWND owner) {
     cfg.user_agent = pj_str((char *)"PlainSIP/0.4.0");
     cfg.cb.on_call_state = stateChanged;
     cfg.cb.on_incoming_call = incoming;
+    cfg.cb.on_call_replace_request = [](int, pjsip_rx_data *, int *code, pj_str_t *) {
+        *code = PJSIP_SC_BUSY_HERE;
+    };
     cfg.cb.on_call_transfer_request = [](int, const pj_str_t *, pjsip_status_code *code) {
         *code = PJSIP_SC_FORBIDDEN;
     };

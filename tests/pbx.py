@@ -38,17 +38,24 @@ def header(message, name):
     return next(line for line in message.split("\r\n") if line.lower().startswith(name.lower() + ":"))
 
 
+callers = {"reject": "2001", "cancel": "2002", "answer": "2003", "busy": "2004",
+           "replace": "2005", "early": "2006", "short": "2007", "waiting": "2008"}
+
+
 def incoming(name):
     dest = f"sip:1001@127.0.0.1:{address[1]}"
     body = ("v=0\r\no=peer 1 1 IN IP4 127.0.0.1\r\ns=test\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"
             "m=audio 15072 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n")
-    caller = {"reject": "2001", "cancel": "2002", "answer": "2003", "busy": "2004"}[name]
+    caller = callers[name]
     lines = [f"INVITE {dest} SIP/2.0",
              f"Via: SIP/2.0/UDP 127.0.0.1:15070;branch=z9hG4bK-{name}",
              f"From: <sip:{caller}@127.0.0.1>;tag={name}", f"To: <{dest}>",
              f"Call-ID: {name}@localhost", "CSeq: 1 INVITE", "Max-Forwards: 70",
              "Contact: <sip:peer@127.0.0.1:15070>", "Content-Type: application/sdp",
              f"Content-Length: {len(body)}", "", body]
+    if name == "replace":
+        tag = re.search(r";tag=([^;\s]+)", header(calls["answer-response"], "To")).group(1)
+        lines.insert(8, f"Replaces: answer@localhost;to-tag={tag};from-tag=answer")
     calls[name] = lines
     sip.sendto("\r\n".join(lines).encode(), address)
 
@@ -74,8 +81,11 @@ while time.monotonic() < deadline:
         message = data.decode()
         if sock is control:
             client = peer
-            if message in ("reject", "cancel", "answer", "busy"):
+            if message in callers:
                 incoming(message)
+            elif message == "end-short":
+                request("short", "ACK", calls["short-response"])
+                request("short", "BYE", calls["short-response"])
             elif message == "send-cancel":
                 request("cancel", "CANCEL")
             elif message == "bye":
@@ -88,15 +98,21 @@ while time.monotonic() < deadline:
             cseq = header(message, "CSeq").split()[-1]
             if name not in calls:
                 continue
+            if code == 100 and name == "early" and name not in seen:
+                seen.add(name)
+                request(name, "CANCEL")
             if code == 180 and cseq == "INVITE" and name not in seen:
                 seen.add(name)
                 notify(name + ":180")
             if code >= 200 and cseq == "INVITE":
-                expected = {"reject": 486, "cancel": 487, "answer": 200, "busy": 486}[name]
+                expected = {"cancel": 487, "early": 487, "answer": 200, "short": 200}.get(name, 486)
                 assert code == expected, (name, code)
-                if name != "busy":
+                if name not in ("busy", "waiting", "replace"):
                     assert name in seen, (name, "missing 180")
-                request(name, "ACK", message)
+                if name == "short":
+                    calls["short-response"] = message
+                else:
+                    request(name, "ACK", message)
                 if name == "answer" and name not in finished:
                     calls["answer-response"] = message
                     port = int(re.search(r"m=audio (\d+)", message).group(1))
@@ -104,8 +120,8 @@ while time.monotonic() < deadline:
                 if name not in finished:
                     finished.add(name)
                     notify(name + ":" + str(code))
-            elif name == "answer" and cseq == "BYE" and code == 200:
-                notify("bye:200")
+            elif cseq == "BYE" and code == 200:
+                notify(name + ":bye")
             continue
         address = peer
         method = message.split()[0]

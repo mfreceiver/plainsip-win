@@ -47,6 +47,16 @@ bool peerEvent(const char *expected) {
     }
     return true;
 }
+// Keep the UI from dispatching messages until the SIP worker has finished
+// the exchange. This forces both races without relying on timer alignment.
+void awaitPeer(const char *event) {
+    auto deadline = GetTickCount64() + 4000;
+    while (!peerEvent(event)) {
+        if (GetTickCount64() >= deadline)
+            exit(64);
+        Sleep(5);
+    }
+}
 bool incomingTests() {
     static int stage = 0;
     switch (stage) {
@@ -64,44 +74,49 @@ bool incomingTests() {
             exit(54);
         if (sip::slot >= 0 || sip::recorder >= 0 || value(124) != L"拒接")
             exit(61);
-        send(124, BM_CLICK);
+        peerCommand("waiting");
         break;
     case 3:
-        if (!peerEvent("reject:486")) return false;
+        if (!peerEvent("waiting:486")) return false;
+        if (!ringing || number != L"2001") exit(65);
+        send(124, BM_CLICK);
         break;
     case 4:
+        if (!peerEvent("reject:486")) return false;
+        break;
+    case 5:
         if (sip::call != -1 || history.empty()) return false;
         if (history.front().find(L"已拒接") == wstring::npos ||
             split(history.front(), L'\t').at(1) != L"2001") exit(55);
         peerCommand("cancel");
         break;
-    case 5:
+    case 6:
         if (!peerEvent("cancel:180")) return false;
         break;
-    case 6:
+    case 7:
         if (!ringing || number != L"2002") return false;
         peerCommand("send-cancel");
         break;
-    case 7:
+    case 8:
         if (!peerEvent("cancel:487")) return false;
         break;
-    case 8:
+    case 9:
         if (sip::call != -1 || history.size() < 2) return false;
         if (history.front().find(L"未接来电") == wstring::npos ||
             split(history.front(), L'\t').at(1) != L"2002") exit(56);
         peerCommand("answer");
         break;
-    case 9:
+    case 10:
         if (!peerEvent("answer:180")) return false;
         break;
-    case 10:
+    case 11:
         if (!ringing || number != L"2003") return false;
         send(130, BM_CLICK);
         break;
-    case 11:
+    case 12:
         if (!peerEvent("answer:200")) return false;
         break;
-    case 12:
+    case 13:
         if (!connected || sip::slot < 0) return false;
         if (ringing || !routed(0, sip::slot) || !routed(sip::slot, 0)) exit(57);
         if ((sip::recorder >= 0) != automatic)
@@ -111,21 +126,45 @@ bool incomingTests() {
         command(127, 0);
         peerCommand("busy");
         break;
-    case 13:
+    case 14:
         if (!peerEvent("busy:486")) return false;
         if (!connected || number != L"2003" || history.size() != 2) exit(58);
-        peerCommand("bye");
-        break;
-    case 14:
-        if (!peerEvent("bye:200")) return false;
+        peerCommand("replace");
         break;
     case 15:
+        if (!peerEvent("replace:486")) return false;
+        if (!connected || number != L"2003") exit(66);
+        peerCommand("bye");
+        break;
+    case 16:
+        if (!peerEvent("answer:bye")) return false;
+        break;
+    case 17:
         if (sip::call != -1 || history.size() < 3 || !jobs.empty()) return false;
         if (history.front().find(L"来电通话") == wstring::npos ||
             split(history.front(), L'\t').at(1) != L"2003") exit(59);
         if (audioFor(history.front()).empty() != notesOnly || noteFor(history.front()).empty() ||
             !loadHistory() || history.size() != 3)
             exit(63);
+        peerCommand("early");
+        awaitPeer("early:487");
+        break;
+    case 18:
+        if (history.size() != 4 || ringing || sip::call != -1 ||
+            history.front().find(L"未接来电\t2006") == wstring::npos) exit(67);
+        peerCommand("short");
+        break;
+    case 19:
+        if (!peerEvent("short:180")) return false;
+        send(130, BM_CLICK);
+        awaitPeer("short:200");
+        peerCommand("end-short");
+        awaitPeer("short:bye");
+        break;
+    case 20:
+        if (history.size() != 5 || sip::call != -1 ||
+            history.front().find(L"来电通话") == wstring::npos ||
+            split(history.front(), L'\t').at(1) != L"2007") exit(68);
         if (!saveHistory({}) || !loadHistory() || !history.empty()) exit(60);
         refreshHistory();
         closesocket(peer);

@@ -462,6 +462,12 @@ wstring duration() {
     auto sec = (GetTickCount64() - since) / 1000;
     return to_wstring(sec / 60) + L":" + (sec % 60 < 10 ? L"0" : L"") + to_wstring(sec % 60);
 }
+void markConnected(ULONGLONG when) {
+    if (!connected) {
+        connected = true;
+        since = when;
+    }
+}
 void tick() {
     for (auto it = jobs.begin(); it != jobs.end();) {
         if (it->wait_for(chrono::seconds(0)) == future_status::ready) {
@@ -505,10 +511,7 @@ void tick() {
                 return;
             }
             if (info.state == PJSIP_INV_STATE_CONFIRMED) {
-                if (!connected) {
-                    connected = true;
-                    since = GetTickCount64();
-                }
+                markConnected(GetTickCount64());
                 if (pendingRecord && sip::slot >= 0) {
                     startRecording();
                     if (sip::call == -1)
@@ -589,6 +592,14 @@ void dial(wstring dest) {
         return warn(L"呼叫失败，请检查注册和音频设备。");
     beginCall(dest, false);
 }
+void addHistory(const wstring &row) {
+    history.insert(history.begin(), row);
+    if (history.size() > 200)
+        history.resize(200);
+    if (!saveHistory(history))
+        warn(L"通话记录未保存，请检查程序目录权限和 Recents.txt。");
+    refreshHistory();
+}
 void finish(int code) {
     stopRinging();
     wstring summary;
@@ -614,18 +625,13 @@ void finish(int code) {
             // The WAV remains available if a worker cannot start.
         }
     }
-    history.insert(history.begin(), row);
     number.clear();
     label(100, L"");
     pendingRecord = false;
     result = summary;
     if (page == 0 && !editing)
         SetFocus(item(100));
-    if (history.size() > 200)
-        history.resize(200);
-    if (!saveHistory(history))
-        warn(L"通话记录未保存，请检查程序目录权限和 Recents.txt。");
-    refreshHistory();
+    addHistory(row);
     tick();
 }
 void command(int id, int event) {
@@ -962,12 +968,21 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
         break;
     case sip::offered: {
         wstring caller;
-        if (sip::acceptOffer((int)l, w, caller)) {
-            beginCall(caller.empty() ? unknownCaller : caller, true);
+        auto offer = sip::acceptOffer((int)l, w, caller);
+        if (caller.empty())
+            caller = unknownCaller;
+        if (offer == sip::OfferResult::missed)
+            addHistory(stamp(L"%m-%d %H:%M") + L"    未接来电\t" + caller + L"\t" + uniqueTime());
+        if (offer == sip::OfferResult::ringing) {
+            beginCall(caller, true);
             restore();
         }
         return TRUE;
     }
+    case sip::confirmed:
+        if (w && w == sip::currentToken)
+            markConnected((ULONGLONG)l);
+        return TRUE;
     case sip::ended:
         if (w && w == sip::currentToken)
             finish((int)l);
