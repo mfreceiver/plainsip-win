@@ -5,15 +5,44 @@
 #undef wWinMain
 #include <cstdio>
 
-bool notesOnly = false, manual = false;
+bool notesOnly = false;
+bool routed(int from, int to) {
+    pjsua_conf_port_info info{};
+    if (pjsua_conf_get_port_info(from, &info) != PJ_SUCCESS)
+        exit(40);
+    for (unsigned i = 0; i < info.listener_cnt; ++i)
+        if (info.listeners[i] == to)
+            return true;
+    return false;
+}
 void CALLBACK step(HWND, UINT, UINT_PTR, DWORD) {
+    static bool sawDot = false, sawGap = false;
     static int phase = 0, attempts = 0;
     if (++attempts > 100) {
         printf("timeout phase=%d status=%d call=%d\n", phase, sip::status(), sip::call);
         exit(1);
     }
+    if (connected && phase >= 2 && phase <= 6) {
+        sawDot |= ui::recordingDot;
+        sawGap |= !ui::recordingDot;
+    }
     switch (phase) {
     case 0: {
+        RECT r;
+        if (!GetWindowRect(win, &r) || r.left != 32 || r.top != 48)
+            exit(41);
+        SetWindowPos(win, nullptr, 60, 70, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        SendMessage(win, WM_EXITSIZEMOVE, 0, 0);
+        SetWindowPos(win, nullptr, 10, 10, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        restorePosition();
+        if (!GetWindowRect(win, &r) || r.left != 60 || r.top != 70)
+            exit(42);
+        POINT missing{-30000, -30000};
+        RegSetKeyValue(HKEY_CURRENT_USER, key, L"WindowPosition", REG_BINARY, &missing, sizeof(missing));
+        restorePosition();
+        GetWindowRect(win, &r);
+        if (!MonitorFromRect(&r, MONITOR_DEFAULTTONULL))
+            exit(43);
         if (page || item(208) || !IsWindowVisible(item(122)) || IsWindowVisible(item(124)))
             exit(6);
         if (!historyReadable || history != vector<wstring>{L"旧记录\t1001"} ||
@@ -37,7 +66,7 @@ void CALLBACK step(HWND, UINT, UINT_PTR, DWORD) {
             exit(29);
         send(410, BM_CLICK);
         send(414, BM_CLICK);
-        if (notesOnly || manual)
+        if (notesOnly)
             send(414, BM_CLICK);
         if (!load(L"Account", true).empty() || sip::account != -1)
             exit(30);
@@ -54,7 +83,7 @@ void CALLBACK step(HWND, UINT, UINT_PTR, DWORD) {
         command(412, 0);
         if (speedDial != L"1002" || page != 3 || !IsWindowEnabled(item(415)))
             exit(31);
-        if (automatic == (notesOnly || manual) || load(L"Automatic") != (automatic ? L"1" : L"0"))
+        if (automatic == notesOnly || load(L"Automatic") != (automatic ? L"1" : L"0"))
             exit(13);
         if (split(load(L"Account", true), L'\n').at(3) != L"test")
             exit(7);
@@ -97,7 +126,7 @@ void CALLBACK step(HWND, UINT, UINT_PTR, DWORD) {
         command(20, 0);
         if (value(409) != L"*8#" || value(402) != L"127.0.0.1" || sip::status() != 200)
             exit(33);
-        if (manual || notesOnly)
+        if (notesOnly)
             command(123, 0);
         else {
             ShowWindow(win, SW_HIDE);
@@ -118,9 +147,9 @@ void CALLBACK step(HWND, UINT, UINT_PTR, DWORD) {
             exit(34);
         if ((sip::recorder >= 0) != automatic)
             exit(2);
-        if (manual)
-            command(126, 0);
-        command(125, 0);
+        if (item(125) || item(126) || !IsWindowVisible(item(127)))
+            exit(14);
+        send(103, BM_CLICK);
         if (!sip::muted || !sip::tone('5'))
             exit(3);
         break;
@@ -128,11 +157,12 @@ void CALLBACK step(HWND, UINT, UINT_PTR, DWORD) {
         printf("input=%u output=%u\n", ui::input, ui::output);
         if (ui::input || !ui::output || !IsWindowVisible(item(124)))
             exit(10);
-        if (!notesOnly) {
-            command(126, 0);
-            tick();
-            if (sip::recorder < 0 || IsWindowEnabled(item(126)))
-                exit(14);
+        {
+            RECT left, right;
+            GetWindowRect(item(124), &left);
+            GetWindowRect(item(127), &right);
+            if (left.right >= right.left || left.right - left.left != right.right - right.left)
+                exit(47);
         }
         command(127, 0);
         if (!editing || !IsWindowVisible(item(128)))
@@ -146,11 +176,27 @@ void CALLBACK step(HWND, UINT, UINT_PTR, DWORD) {
         command(127, 0);
         send(128, EM_SETSEL, 0, -1);
         send(128, EM_REPLACESEL, TRUE, (LPARAM)L"通话备注 1001 #*\r\n第二行");
-        command(125, 0);
-        if (sip::muted)
+        send(104, BM_CLICK);
+        if (!sip::muted || !sip::speakerMuted || ui::output)
             exit(4);
+        send(103, BM_CLICK);
+        break;
+    case 4:
+        if (sip::muted || !routed(0, sip::slot) || routed(sip::slot, 0) || ui::output)
+            exit(44);
+        if (!notesOnly && !routed(sip::slot, pjsua_recorder_get_conf_port(sip::recorder)))
+            exit(45);
+        send(104, BM_CLICK);
+        break;
+    case 5:
+        if (sip::speakerMuted || !routed(sip::slot, 0) || !ui::output)
+            exit(46);
+        send(104, BM_CLICK);
+        send(103, BM_CLICK);
         break;
     case 6:
+        if (sawDot != automatic || !sawGap)
+            exit(48);
         command(124, 0);
         break;
     case 7:
@@ -158,7 +204,7 @@ void CALLBACK step(HWND, UINT, UINT_PTR, DWORD) {
             return;
         if (sip::recorder != -1 || split(history.at(0), L'\t').at(1) != L"*8#")
             exit(5);
-        if (ui::input || ui::output || !IsWindowVisible(item(122)))
+        if (ui::recordingDot || sip::muted || sip::speakerMuted || ui::input || ui::output || !IsWindowVisible(item(122)))
             exit(11);
         if (!value(100).empty())
             exit(16);
@@ -187,8 +233,9 @@ void CALLBACK step(HWND, UINT, UINT_PTR, DWORD) {
 }
 int WINAPI wWinMain(HINSTANCE app, HINSTANCE prev, PWSTR args, int show) {
     notesOnly = !wcscmp(args, L"/notes");
-    manual = !wcscmp(args, L"/manual");
     RegDeleteTree(HKEY_CURRENT_USER, key);
+    POINT pos{32, 48};
+    RegSetKeyValue(HKEY_CURRENT_USER, key, L"WindowPosition", REG_BINARY, &pos, sizeof(pos));
     wchar_t path[MAX_PATH];
     if (GetModuleFileName(nullptr, path, MAX_PATH) >= MAX_PATH)
         return 26;

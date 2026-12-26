@@ -8,6 +8,7 @@ constexpr COLORREF ink = RGB(27, 49, 65), teal = RGB(0, 122, 105), soft = RGB(94
                    white = RGB(255, 255, 255);
 HFONT digits, numberFont, textFont, small;
 unsigned input, output;
+bool recordingDot = false;
 int registration = -1;
 
 void initFonts() {
@@ -23,6 +24,9 @@ void initFonts() {
         SendMessage(child, WM_SETFONT, (WPARAM)small, TRUE);
     send(100, WM_SETFONT, (WPARAM)numberFont, TRUE);
 }
+bool silenced(int id) {
+    return (id == 103 && sip::muted) || (id == 104 && sip::speakerMuted);
+}
 void updateMeters() {
     unsigned mic = 0, speaker = 0;
     // Sound device port 0 receives the speaker mix and supplies microphone samples.
@@ -30,7 +34,7 @@ void updateMeters() {
         mic = speaker = 0;
     auto update = [](int id, unsigned &level, unsigned sample) {
         unsigned next =
-            sip::slot < 0 || (id == 103 && sip::muted) ? 0 : max(sample, level > 18 ? level - 18 : 0u);
+            sip::slot < 0 || silenced(id) ? 0 : max(sample, level > 18 ? level - 18 : 0u);
         if (next != level) {
             level = next;
             InvalidateRect(item(id), nullptr, FALSE);
@@ -56,6 +60,8 @@ void icon(HDC dc, int id, int x, int y, COLORREF color) {
     Pen p(c, 1.65f);
     p.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
     p.SetLineJoin(LineJoinRound);
+    if (silenced(id))
+        g.DrawLine(&p, -8, -8, 8, 8);
     switch (id) {
     case 20:
         g.DrawLine(&p, 6, 0, -6, 0);
@@ -173,13 +179,13 @@ void draw(const DRAWITEMSTRUCT &d) {
     bool key = id >= 110 && id <= 121;
     bool primary = id == 122 || id == 124 || id == 301 || id == 412;
     bool disabled = d.itemState & ODS_DISABLED;
-    bool active = (id == 125 && sip::muted) || (id == 126 && sip::recorder >= 0);
+    bool active = silenced(id);
     COLORREF fg = key ? ink : teal, bg = key ? pale : white;
     if (id == 22 || id == 415 || id == 418 || (id == 24 && pinned))
         bg = mint;
     if (id == 25 || (id == 24 && !pinned))
         fg = soft;
-    if (id == 127 || id == 123 || id == 125 || id == 126 || id == 302 || id == 413)
+    if (id == 127 || id == 123 || id == 302 || id == 413)
         bg = mint;
     if (primary) {
         bg = id == 124 ? red : teal;
@@ -237,7 +243,7 @@ void draw(const DRAWITEMSTRUCT &d) {
                                                              : RGB(220, 229, 233)));
                 g.FillRectangle(&b, x + i * span / 18, h / 2 - px(4), max(1, span / 18 - px(2)), px(8));
             }
-            fg = soft;
+            fg = active ? red : disabled ? soft : teal;
         } else if (id == 101) {
             Pen p(color(soft), 1.6f);
             g.TranslateTransform(float(w / 2), float(h / 2));
@@ -249,10 +255,22 @@ void draw(const DRAWITEMSTRUCT &d) {
         }
     }
     auto oldFont = SelectObject(dc, key                                  ? digits
-                                    : id == 11 || id == 103 || id == 104 ? small
+                                    : id == 11 || id == 102             ? small
                                                                          : textFont);
     SetTextColor(dc, fg);
     SetBkMode(dc, TRANSPARENT);
+    if (id == 102) {
+        SetTextColor(dc, soft);
+        if (recordingDot && sip::recorder >= 0) {
+            auto text = value(id);
+            SIZE size{};
+            GetTextExtentPoint32(dc, text.c_str(), int(text.size()), &size);
+            Graphics g(dc);
+            g.SetSmoothingMode(SmoothingModeAntiAlias);
+            SolidBrush dot(color(RGB(232, 47, 60)));
+            g.FillEllipse(&dot, int((w - size.cx) / 2) - px(14), h / 2 - px(4), px(8), px(8));
+        }
+    }
     if (id == 10) {
         DrawIconEx(dc, px(2), (h - px(22)) / 2, tray.hIcon, px(22), px(22), 0, nullptr, DI_NORMAL);
         r.left = px(32);
@@ -263,7 +281,7 @@ void draw(const DRAWITEMSTRUCT &d) {
         r.left = px(29);
     }
     if (id == 103 || id == 104)
-        icon(dc, id, px(10), h / 2, soft);
+        icon(dc, id, px(10), h / 2, fg);
     else if (id == 22 || id == 24 || id == 25 || id == 123)
         icon(dc, id, w / 2, h / 2, fg);
     else if (id != 101 && id != 122)

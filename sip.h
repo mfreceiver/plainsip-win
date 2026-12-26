@@ -21,7 +21,7 @@ inline pj_str_t str(string &value) {
 constexpr UINT ended = WM_APP + 1;
 inline HWND window;
 inline int account = -1, call = -1, recorder = -1, slot = -1;
-inline bool muted = false, started = false;
+inline bool muted = false, speakerMuted = false, started = false;
 inline wstring remote;
 
 // PJSUA workers only notify the UI. All outgoing call state belongs to the UI thread.
@@ -41,7 +41,7 @@ inline bool start(HWND owner) {
     pjsua_config cfg;
     pjsua_config_default(&cfg);
     cfg.max_calls = 2; // reserve a slot to reject an incoming INVITE
-    cfg.user_agent = pj_str((char *)"PlainSIP/0.2.0");
+    cfg.user_agent = pj_str((char *)"PlainSIP/0.3.0");
     cfg.cb.on_call_state = stateChanged;
     cfg.cb.on_incoming_call = incoming;
     cfg.cb.on_call_transfer_request = [](int, const pj_str_t *, pjsip_status_code *code) {
@@ -164,6 +164,15 @@ inline bool mute() {
         stopRecording();
     return true;
 }
+inline bool toggleSpeaker() {
+    if (slot < 0)
+        return false;
+    auto change = speakerMuted ? pjsua_conf_connect : pjsua_conf_disconnect;
+    if (change(slot, 0) != PJ_SUCCESS)
+        return false;
+    speakerMuted = !speakerMuted;
+    return true;
+}
 inline bool mediaState(const pjsua_call_info &info) {
     if (info.media_status != PJSUA_CALL_MEDIA_ACTIVE) {
         slot = -1;
@@ -172,7 +181,7 @@ inline bool mediaState(const pjsua_call_info &info) {
     if (slot == info.conf_slot)
         return true;
     slot = info.conf_slot;
-    if (pjsua_conf_connect(slot, 0) != PJ_SUCCESS ||
+    if ((!speakerMuted && pjsua_conf_connect(slot, 0) != PJ_SUCCESS) ||
         (!muted && pjsua_conf_connect(0, slot) != PJ_SUCCESS))
         return false;
     return recorder == -1 || connectRecorder();
@@ -192,6 +201,6 @@ inline bool tone(char digit) {
 inline void reset() {
     stopRecording();
     slot = call = -1;
-    muted = false;
+    muted = speakerMuted = false;
 }
 } // namespace sip

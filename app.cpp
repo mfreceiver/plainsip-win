@@ -328,7 +328,7 @@ void showActions() {
     bool retry = editing && !active;
     if (bool(GetWindowLong(item(22), GWL_STYLE) & WS_VISIBLE) != (page == 0 && !active))
         ShowWindow(item(22), page == 0 && !active ? SW_SHOW : SW_HIDE);
-    for (int id = 122; id <= 127; id++) {
+    for (int id : {122, 123, 124, 127}) {
         bool visible = page == 0 && (retry ? id == 127 : (id >= 124) == active);
         if (bool(GetWindowLong(item(id), GWL_STYLE) & WS_VISIBLE) != visible)
             ShowWindow(item(id), visible ? SW_SHOW : SW_HIDE);
@@ -513,15 +513,23 @@ void tick() {
                 result = L"正在振铃…";
         }
     }
+    bool dot = sip::recorder >= 0 && (GetTickCount64() - since) % 1000 < 500;
+    if (ui::recordingDot != dot) {
+        ui::recordingDot = dot;
+        InvalidateRect(item(102), nullptr, FALSE);
+    }
     if (result != value(102))
         label(102, result);
     ui::updateMeters();
-    EnableWindow(item(125), connected && sip::slot >= 0);
-    EnableWindow(item(126), connected && sip::slot >= 0 && sip::recorder == -1);
-    if (auto caption = sip::muted ? L"取消静音" : L"静音"; value(125) != caption)
-        label(125, caption);
-    if (auto caption = sip::recorder != -1 ? L"录音中" : L"录音"; value(126) != caption)
-        label(126, caption);
+    for (int id : {103, 104}) {
+        EnableWindow(item(id), connected && sip::slot >= 0);
+        auto caption = id == 103 ? (sip::muted ? L"恢复麦克风" : L"麦克风静音")
+                                 : (sip::speakerMuted ? L"恢复扬声器" : L"屏蔽扬声器");
+        if (value(id) != caption) {
+            label(id, caption);
+            InvalidateRect(item(id), nullptr, FALSE);
+        }
+    }
 }
 void dial(wstring dest) {
     if (sip::call != -1)
@@ -638,13 +646,13 @@ void command(int id, int event) {
         if (sip::call != -1)
             pjsua_call_hangup(sip::call, 0, nullptr, nullptr);
         break;
-    case 125:
-        if (!sip::mute())
-            warn(L"静音切换失败。");
-        break;
-    case 126:
-        if (connected && sip::recorder == -1 && sip::slot >= 0)
-            startRecording();
+    case 103:
+    case 104:
+        if (connected && sip::slot >= 0) {
+            if (!(id == 103 ? sip::mute() : sip::toggleSpeaker()))
+                warn(L"静音切换失败。");
+            tick();
+        }
         break;
     case 127:
         if (!editing || saveNote())
@@ -706,6 +714,28 @@ void command(int id, int event) {
         sip::logout();
         break;
     }
+}
+void savePosition() {
+    RECT r;
+    if (IsIconic(win) || IsZoomed(win) || !GetWindowRect(win, &r))
+        return;
+    POINT pos{r.left, r.top};
+    RegSetKeyValue(HKEY_CURRENT_USER, key, L"WindowPosition", REG_BINARY, &pos, sizeof(pos));
+}
+void restorePosition() {
+    POINT pos{};
+    DWORD size = sizeof(pos);
+    RECT r;
+    if (RegGetValue(HKEY_CURRENT_USER, key, L"WindowPosition", RRF_RT_REG_BINARY, nullptr, &pos, &size) ||
+        size != sizeof(pos) || !GetWindowRect(win, &r))
+        return;
+    MONITORINFO monitor{sizeof(MONITORINFO)};
+    if (!GetMonitorInfo(MonitorFromPoint(pos, MONITOR_DEFAULTTONEAREST), &monitor))
+        return;
+    const auto &work = monitor.rcWork;
+    auto x = max(work.left, min(pos.x, work.right - (r.right - r.left)));
+    auto y = max(work.top, min(pos.y, work.bottom - (r.bottom - r.top)));
+    SetWindowPos(win, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 void restore() {
     ShowWindow(win, SW_RESTORE);
@@ -812,8 +842,12 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
     switch (msg) {
     case WM_INITDIALOG:
         win = h;
+        restorePosition();
         SetWindowText(h, L"PlainSIP");
         init();
+        return FALSE;
+    case WM_EXITSIZEMOVE:
+        savePosition();
         return FALSE;
     case WM_HOTKEY:
         if (hotkeyId && w == WPARAM(hotkeyId) && IsWindowEnabled(win) &&
@@ -840,7 +874,7 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
         return (INT_PTR)GetStockObject(WHITE_BRUSH);
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLOREDIT:
-        SetTextColor((HDC)w, GetDlgCtrlID((HWND)l) == 102 ? ui::soft : ui::ink);
+        SetTextColor((HDC)w, ui::ink);
         SetBkColor((HDC)w, ui::white);
         return (INT_PTR)GetStockObject(WHITE_BRUSH);
     case WM_DRAWITEM:
@@ -876,6 +910,7 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
             shutdownPhone();
         break;
     case WM_DESTROY:
+        savePosition();
         for (auto f : {ui::numberFont, ui::digits, ui::textFont, ui::small})
             DeleteObject(f);
         PostQuitMessage(0);
