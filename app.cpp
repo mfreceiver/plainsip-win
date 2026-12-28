@@ -291,6 +291,7 @@ void reveal(const wstring &row) {
 }
 #include "ui.h"
 void dial(wstring dest);
+void minimizeToTray();
 void historyAction(int index, bool open) {
     if (index < 0 || size_t(index) >= history.size())
         return;
@@ -681,7 +682,7 @@ void command(int id, int event) {
         }
         break;
     case 25:
-        ShowWindow(win, inTray ? SW_HIDE : SW_MINIMIZE);
+        minimizeToTray();
         break;
     case 100:
         if (event == EN_SETFOCUS)
@@ -829,6 +830,12 @@ void restorePosition() {
 void restore() {
     ShowWindow(win, SW_RESTORE);
     SetForegroundWindow(win);
+}
+// The window never owns a taskbar button, so a minimized window could not be
+// reached again. Hiding is safe even without a tray icon: addTray() restores
+// the window while it keeps retrying.
+void minimizeToTray() {
+    ShowWindow(win, SW_HIDE);
 }
 void openSettings() {
     if (sip::call != -1)
@@ -1077,6 +1084,17 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
         else
             ui::draw(*(DRAWITEMSTRUCT *)l);
         return TRUE;
+    case WM_SYSCOMMAND:
+        // Win+Down and Show Desktop would otherwise leave a minimized tool window.
+        if ((w & 0xfff0) == SC_MINIMIZE) {
+            minimizeToTray();
+            return TRUE;
+        }
+        return FALSE;
+    case WM_SIZE:
+        if (w == SIZE_MINIMIZED)
+            minimizeToTray();
+        return FALSE;
     case WM_TIMER:
         if (w == 5) {
             SetTimer(win, 5, sip::call == -1 ? 24 * 60 * 60 * 1000 : 60000, nullptr);

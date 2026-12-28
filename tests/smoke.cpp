@@ -210,6 +210,23 @@ void CALLBACK step(HWND, UINT, UINT_PTR, DWORD) {
         GetWindowRect(win, &r);
         if (!MonitorFromRect(&r, MONITOR_DEFAULTTONULL))
             exit(43);
+        // No taskbar button: the window is a tool window and every minimize hides it.
+        if (!(GetWindowLong(win, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) || !IsWindowVisible(win))
+            exit(73);
+        command(25, 0);
+        if (IsWindowVisible(win))
+            exit(74);
+        restore();
+        SendMessage(win, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+        if (IsWindowVisible(win) || IsIconic(win))
+            exit(74);
+        restore();
+        ShowWindow(win, SW_MINIMIZE);
+        if (IsWindowVisible(win))
+            exit(74);
+        restore();
+        if (!IsWindowVisible(win) || IsIconic(win) || GetWindowLong(win, GWL_EXSTYLE) & WS_EX_APPWINDOW)
+            exit(75);
         if (page || item(208) || !IsWindowVisible(item(122)) || IsWindowVisible(item(124)))
             exit(6);
         if (!historyReadable || history != vector<wstring>{L"旧记录\t1001"} ||
