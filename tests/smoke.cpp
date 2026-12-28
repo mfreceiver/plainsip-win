@@ -74,6 +74,9 @@ bool incomingTests() {
             exit(54);
         if (sip::slot >= 0 || sip::recorder >= 0 || value(124) != L"拒接")
             exit(61);
+        updates::check();
+        if (updates::stage != updates::Stage::idle || IsWindowVisible(updates::panel))
+            exit(79);
         updates::stage = updates::Stage::ready;
         updates::show();
         if (!IsWindowVisible(updates::panel)) exit(70);
@@ -227,6 +230,28 @@ void CALLBACK step(HWND, UINT, UINT_PTR, DWORD) {
         restore();
         if (!IsWindowVisible(win) || IsIconic(win) || GetWindowLong(win, GWL_EXSTYLE) & WS_EX_APPWINDOW)
             exit(75);
+        // Updates are checked on request only: a result is shown while the panel
+        // is open and discarded once the user has closed it.
+        auto found = [] { update::Result r; r.version = L"9.9.9"; return r; };
+        updates::worker = async(launch::async, found);
+        updates::worker.wait();
+        updates::stage = updates::Stage::checking;
+        updates::manual = true;
+        updates::poll();
+        wchar_t status[128];
+        GetDlgItemText(updates::panel, 501, status, 128);
+        if (updates::stage != updates::Stage::available || !IsWindowVisible(updates::panel) ||
+            !wcsstr(status, L"9.9.9") || !IsWindowVisible(GetDlgItem(updates::panel, 502)))
+            exit(76);
+        SendMessage(updates::panel, WM_CLOSE, 0, 0);
+        if (updates::stage != updates::Stage::idle || IsWindowVisible(updates::panel) || updates::manual)
+            exit(77);
+        updates::worker = async(launch::async, found);
+        updates::worker.wait();
+        updates::stage = updates::Stage::checking;
+        updates::poll();
+        if (updates::stage != updates::Stage::idle || IsWindowVisible(updates::panel))
+            exit(78);
         if (page || item(208) || !IsWindowVisible(item(122)) || IsWindowVisible(item(124)))
             exit(6);
         if (!historyReadable || history != vector<wstring>{L"旧记录\t1001"} ||
