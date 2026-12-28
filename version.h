@@ -1,3 +1,3 @@
 #pragma once
-#define SIP_VERSION "1.0.2"
-#define SIP_VERSION_NUM 1,0,2,0
+#define SIP_VERSION "1.0.3"
+#define SIP_VERSION_NUM 1,0,3,0
