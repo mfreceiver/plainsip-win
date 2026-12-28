@@ -240,10 +240,12 @@ void CALLBACK step(HWND, UINT, UINT_PTR, DWORD) {
         updates::poll();
         wchar_t status[128];
         GetDlgItemText(updates::panel, 501, status, 128);
+        RECT offered{}, plain{};
+        GetClientRect(updates::panel, &offered);
         if (updates::stage != updates::Stage::available || !IsWindowVisible(updates::panel) ||
             !wcsstr(status, L"9.9.9") || !IsWindowVisible(GetDlgItem(updates::panel, 502)))
             exit(76);
-        SendMessage(updates::panel, WM_CLOSE, 0, 0);
+        SendDlgItemMessage(updates::panel, 503, BM_CLICK, 0, 0);
         if (updates::stage != updates::Stage::idle || IsWindowVisible(updates::panel) || updates::manual)
             exit(77);
         updates::worker = async(launch::async, found);
@@ -252,6 +254,24 @@ void CALLBACK step(HWND, UINT, UINT_PTR, DWORD) {
         updates::poll();
         if (updates::stage != updates::Stage::idle || IsWindowVisible(updates::panel))
             exit(78);
+        // Without an action the panel shrinks to its message; Esc closes it.
+        updates::message = L"已是最新版本。";
+        updates::show();
+        GetClientRect(updates::panel, &plain);
+        if (IsWindowVisible(GetDlgItem(updates::panel, 502)) || plain.bottom >= offered.bottom)
+            exit(80);
+        SendMessage(updates::panel, WM_COMMAND, IDCANCEL, 0);
+        if (IsWindowVisible(updates::panel))
+            exit(81);
+        showAbout();
+        wchar_t version[64];
+        GetDlgItemText(aboutPanel, 511, version, 64);
+        if (!IsWindowVisible(aboutPanel) || !wcsstr(version, update::current) ||
+            !IsWindowVisible(GetDlgItem(aboutPanel, 512)))
+            exit(82);
+        SendDlgItemMessage(aboutPanel, 503, BM_CLICK, 0, 0);
+        if (IsWindowVisible(aboutPanel))
+            exit(83);
         if (page || item(208) || !IsWindowVisible(item(122)) || IsWindowVisible(item(124)))
             exit(6);
         if (!historyReadable || history != vector<wstring>{L"旧记录\t1001"} ||

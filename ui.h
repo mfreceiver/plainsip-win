@@ -27,6 +27,11 @@ void initFonts() {
 bool silenced(int id) {
     return (id == 103 && sip::muted) || (id == 104 && sip::speakerMuted);
 }
+wstring caption(HWND h) {
+    wstring s(GetWindowTextLength(h) + 1, 0);
+    s.resize(GetWindowText(h, s.data(), s.size()));
+    return s;
+}
 void updateMeters() {
     unsigned mic = 0, speaker = 0;
     // Sound device port 0 receives the speaker mix and supplies microphone samples.
@@ -92,6 +97,10 @@ void icon(HDC dc, int id, int x, int y, COLORREF color) {
     }
     case 25:
         g.DrawLine(&p, -6, 2, 6, 2);
+        break;
+    case 503:
+        g.DrawLine(&p, -5, -5, 5, 5);
+        g.DrawLine(&p, -5, 5, 5, -5);
         break;
     case 103:
         g.DrawArc(&p, -3, -8, 6, 6, 180, 180);
@@ -178,14 +187,17 @@ void draw(const DRAWITEMSTRUCT &d) {
         return a;
     };
     bool key = id >= 110 && id <= 121;
-    bool primary = id == 122 || id == 124 || id == 130 || id == 301 || id == 412;
+    bool primary = id == 122 || id == 124 || id == 130 || id == 301 || id == 412 || id == 502;
+    bool link = id >= 512 && id <= 514, muted = id == 511 || (id >= 520 && id <= 522);
     bool disabled = d.itemState & ODS_DISABLED;
     bool active = silenced(id);
     COLORREF fg = key ? ink : teal, bg = key ? pale : white;
     if (id == 22 || id == 415 || id == 418 || (id == 24 && pinned))
         bg = mint;
-    if (id == 25 || (id == 24 && !pinned))
+    if (id == 25 || id == 503 || muted || (id == 24 && !pinned))
         fg = soft;
+    if (id == 510)
+        fg = ink;
     if (id == 127 || id == 123 || id == 302 || id == 413)
         bg = mint;
     if (primary) {
@@ -255,15 +267,15 @@ void draw(const DRAWITEMSTRUCT &d) {
             g.DrawLine(&p, 5, -3, -1, 3);
         }
     }
-    auto oldFont = SelectObject(dc, key                                  ? digits
-                                    : id == 11 || id == 102             ? small
-                                                                         : textFont);
+    auto text = caption(d.hwndItem);
+    auto oldFont = SelectObject(dc, key                                      ? digits
+                                    : id == 11 || id == 102 || link || muted ? small
+                                                                             : textFont);
     SetTextColor(dc, fg);
     SetBkMode(dc, TRANSPARENT);
     if (id == 102) {
         SetTextColor(dc, soft);
         if (recordingDot && sip::recorder >= 0) {
-            auto text = value(id);
             SIZE size{};
             GetTextExtentPoint32(dc, text.c_str(), int(text.size()), &size);
             Graphics g(dc);
@@ -272,7 +284,7 @@ void draw(const DRAWITEMSTRUCT &d) {
             g.FillEllipse(&dot, int((w - size.cx) / 2) - px(14), h / 2 - px(4), px(8), px(8));
         }
     }
-    if (id == 10) {
+    if (id == 10 || id == 500) {
         DrawIconEx(dc, px(2), (h - px(22)) / 2, tray.hIcon, px(22), px(22), 0, nullptr, DI_NORMAL);
         r.left = px(32);
         SetTextColor(dc, ink);
@@ -283,12 +295,22 @@ void draw(const DRAWITEMSTRUCT &d) {
     }
     if (id == 103 || id == 104)
         icon(dc, id, px(10), h / 2, fg);
-    else if (id == 22 || id == 24 || id == 25 || id == 123)
+    else if (id == 22 || id == 24 || id == 25 || id == 123 || id == 503)
         icon(dc, id, w / 2, h / 2, fg);
-    else if (id != 101 && id != 122)
-        DrawText(dc, value(id).c_str(), -1, &r,
-                 DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX |
-                     (id == 10 || id == 11 || id == 20 ? DT_LEFT : DT_CENTER));
+    else if (id != 101 && id != 122) {
+        // Panel text hangs from the left edge like the main window's title and status.
+        bool left = id == 10 || id == 500 || id == 11 || id == 20 || id == 510 || link || muted;
+        DrawText(dc, text.c_str(), -1, &r,
+                 DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | (left ? DT_LEFT : DT_CENTER));
+        if (link) {
+            SIZE size{};
+            GetTextExtentPoint32(dc, text.c_str(), int(text.size()), &size);
+            int bottom = (h + size.cy) / 2 - px(1);
+            RECT line{r.left, bottom, r.left + size.cx, bottom + 1};
+            SetDCBrushColor(dc, teal);
+            FillRect(dc, &line, (HBRUSH)GetStockObject(DC_BRUSH));
+        }
+    }
     if ((d.itemState & ODS_FOCUS) && !(d.itemState & ODS_NOFOCUSRECT)) {
         InflateRect(&r, -px(5), -px(4));
         DrawFocusRect(dc, &r);

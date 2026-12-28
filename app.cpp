@@ -12,7 +12,7 @@
 #include <ctime>
 using namespace std;
 
-HWND win;
+HWND win, aboutPanel;
 NOTIFYICONDATA tray{};
 constexpr UINT trayEvent = WM_APP + 3;
 #ifdef TEST_NULL_AUDIO
@@ -569,6 +569,7 @@ void stopRinging() {
 #endif
     label(124, L"挂机");
 }
+INT_PTR CALLBACK panelProc(HWND, UINT, WPARAM, LPARAM);
 namespace updates {
 HWND panel;
 bool resume;
@@ -578,6 +579,8 @@ void beginCall(const wstring &dest, bool inbound) {
         ShowWindow(updates::panel, SW_HIDE);
         updates::resume = true;
     }
+    if (aboutPanel && IsWindowVisible(aboutPanel))
+        ShowWindow(aboutPanel, SW_HIDE);
     incomingCall = ringing = inbound;
     rejected = false;
     callId = uniqueTime();
@@ -941,50 +944,67 @@ enum class Stage { idle, checking, available, downloading, ready };
 Stage stage = Stage::idle;
 wstring message;
 
-INT_PTR CALLBACK panelProc(HWND h, UINT msg, WPARAM w, LPARAM) {
-    if (msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(w) == IDCANCEL)) {
-        ShowWindow(h, SW_HIDE);
-        manual = false;
-        if (stage == Stage::available || stage == Stage::ready) {
-            result = {};
-            stage = Stage::idle;
-        }
-        return TRUE;
+// The panel hugs its text; the action button, when offered, keeps its place.
+void say(const wstring &s) {
+    SetDlgItemText(panel, 501, s.c_str());
+    RECT r{0, 32, 164, 8};
+    MapDialogRect(panel, &r);
+    RECT text{0, 0, r.right, 0};
+    HDC dc = GetDC(panel);
+    auto old = SelectObject(dc, ui::small);
+    DrawText(dc, s.c_str(), -1, &text, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    SelectObject(dc, old);
+    ReleaseDC(panel, dc);
+    int height = r.top + text.bottom + r.bottom;
+    if (IsWindowVisible(GetDlgItem(panel, 502))) {
+        RECT full{0, 105, 0, 0};
+        MapDialogRect(panel, &full);
+        height = full.top;
     }
-    if (msg != WM_COMMAND || LOWORD(w) != 502) return FALSE;
-    if (sip::call != -1 || (sip::started && pjsua_call_get_count() != 0)) {
-        SetDlgItemText(h, 501, L"当前有通话，请在挂机后重试。");
-        return TRUE;
-    }
-    if (stage == Stage::available) {
-        try {
-            worker = async(launch::async, update::download, result.version);
-        } catch (const exception &) {
-            SetDlgItemText(h, 501, L"无法启动下载，请稍后重试。");
-            return TRUE;
-        }
-        stage = Stage::downloading;
-        manual = true;
-        message = L"正在下载并校验更新…";
-        SetDlgItemText(h, 501, message.c_str());
-        ShowWindow(GetDlgItem(h, 502), SW_HIDE);
-    } else if (stage == Stage::ready) {
-        if (!saveNote() || !installer.replace(result.data)) {
-            SetDlgItemText(h, 501, L"无法安装，请检查备注保存状态、目录权限和已有的 .new 或 .bak 文件。");
-            return TRUE;
-        }
-        shutdownPhone();
-    }
-    return TRUE;
+    RECT outer{}, client{};
+    GetWindowRect(panel, &outer);
+    GetClientRect(panel, &client);
+    int size = height + outer.bottom - outer.top - client.bottom;
+    SetWindowPos(panel, nullptr, 0, outer.top + (outer.bottom - outer.top - size) / 2,
+                 outer.right - outer.left, size, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 void show() {
     if (!panel)
         panel = CreateDialog(GetModuleHandle(nullptr), MAKEINTRESOURCE(2), win, panelProc);
-    SetDlgItemText(panel, 501, message.c_str());
     SetDlgItemText(panel, 502, stage == Stage::ready ? L"安装并重启" : L"下载更新");
     ShowWindow(GetDlgItem(panel, 502), stage == Stage::available || stage == Stage::ready ? SW_SHOW : SW_HIDE);
+    say(message);
     ShowWindow(panel, SW_SHOW);
     SetForegroundWindow(panel);
+}
+// Closing the panel drops a pending offer; a running check finishes silently.
+void dismiss() {
+    manual = false;
+    if (stage == Stage::available || stage == Stage::ready) {
+        result = {};
+        stage = Stage::idle;
+    }
+}
+// The action button downloads an offered release or installs a verified one.
+void activate() {
+    if (sip::call != -1 || (sip::started && pjsua_call_get_count() != 0))
+        return say(L"当前有通话，请在挂机后重试。");
+    if (stage == Stage::available) {
+        try {
+            worker = async(launch::async, update::download, result.version);
+        } catch (const exception &) {
+            return say(L"无法启动下载，请稍后重试。");
+        }
+        stage = Stage::downloading;
+        manual = true;
+        message = L"正在下载并校验更新…";
+        ShowWindow(GetDlgItem(panel, 502), SW_HIDE);
+        say(message);
+    } else if (stage == Stage::ready) {
+        if (!saveNote() || !installer.replace(result.data))
+            return say(L"无法安装，请检查备注保存状态、目录权限和已有的 .new 或 .bak 文件。");
+        shutdownPhone();
+    }
 }
 void check() {
     if (sip::call != -1) return;
@@ -1036,6 +1056,74 @@ void poll() {
     }
 }
 } // namespace updates
+INT_PTR closePanel(HWND h) {
+    ShowWindow(h, SW_HIDE);
+    if (h == updates::panel)
+        updates::dismiss();
+    return TRUE;
+}
+// Shared by the update and about panels: title drag, close button and links.
+INT_PTR CALLBACK panelProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    switch (msg) {
+    case WM_INITDIALOG:
+        for (HWND child = GetWindow(h, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
+            SendMessage(child, WM_SETFONT, (WPARAM)ui::small, TRUE);
+        return FALSE;
+    case WM_COMMAND: {
+        int id = LOWORD(w);
+        if (HIWORD(w) == STN_CLICKED && id >= 512 && id <= 514) {
+            constexpr wchar_t project[] = L"https://github.com/mfreceiver/plainsip-win";
+            auto path = id == 513 ? L"/blob/main/LICENSE" : id == 514 ? L"/blob/main/THIRD_PARTY.md" : L"";
+            auto url = wstring(project) + path;
+            if ((INT_PTR)ShellExecute(h, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL) <= 32)
+                MessageBox(h, L"无法打开链接，请手动访问项目主页。", L"PlainSIP", MB_ICONWARNING);
+        }
+        if (id == 502 && h == updates::panel)
+            updates::activate();
+        if (id == IDOK || id == IDCANCEL || id == 503)
+            return closePanel(h);
+        return TRUE;
+    }
+    case WM_CLOSE:
+        return closePanel(h);
+    case WM_SETCURSOR: {
+        int id = GetDlgCtrlID((HWND)w);
+        if (id >= 512 && id <= 514) {
+            SetCursor(LoadCursor(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    }
+    case WM_LBUTTONDOWN: {
+        RECT top{0, 0, 0, 27};
+        MapDialogRect(h, &top);
+        if (GET_Y_LPARAM(l) < top.bottom) {
+            SendMessage(h, WM_NCLBUTTONDOWN, HTCAPTION, GetMessagePos());
+            return TRUE;
+        }
+        return FALSE;
+    }
+    case WM_CTLCOLORDLG:
+        return (INT_PTR)GetStockObject(WHITE_BRUSH);
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+        SetTextColor((HDC)w, ui::ink);
+        SetBkColor((HDC)w, ui::white);
+        return (INT_PTR)GetStockObject(WHITE_BRUSH);
+    case WM_DRAWITEM:
+        ui::draw(*(DRAWITEMSTRUCT *)l);
+        return TRUE;
+    }
+    return FALSE;
+}
+void showAbout() {
+    if (!aboutPanel) {
+        aboutPanel = CreateDialog(GetModuleHandle(nullptr), MAKEINTRESOURCE(3), win, panelProc);
+        SetDlgItemText(aboutPanel, 511, (wstring(L"版本 ") + update::current).c_str());
+    }
+    ShowWindow(aboutPanel, SW_SHOW);
+    SetForegroundWindow(aboutPanel);
+}
 INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
     if (taskbar && msg == taskbar) {
         addTray();
@@ -1161,6 +1249,7 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
             AppendMenu(m, MF_STRING | (sip::call != -1 ? MF_GRAYED : 0), 3, L"设置");
             AppendMenu(m, MF_STRING | (sip::call != -1 ? MF_GRAYED : 0), 4, L"检查更新");
             AppendMenu(m, MF_SEPARATOR, 0, nullptr);
+            AppendMenu(m, MF_STRING, 6, L"关于 PlainSIP");
             AppendMenu(m, MF_STRING, 2, L"退出");
             SetForegroundWindow(win);
             int choice = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, win, nullptr);
@@ -1171,6 +1260,8 @@ INT_PTR CALLBACK dialog(HWND h, UINT msg, WPARAM w, LPARAM l) {
                 openSettings();
             if (choice == 4)
                 updates::check();
+            if (choice == 6)
+                showAbout();
             if (choice == 2 && (sip::call == -1 || confirm(L"挂断并退出？")))
                 shutdownPhone();
         }
@@ -1220,8 +1311,9 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int) {
                 warn(L"未能发送 DTMF。");
             continue;
         }
-        if (updates::panel && (msg.hwnd == updates::panel || IsChild(updates::panel, msg.hwnd)) &&
-            IsDialogMessage(updates::panel, &msg)) continue;
+        auto owned = [&](HWND p) { return p && (msg.hwnd == p || IsChild(p, msg.hwnd)); };
+        HWND panel = owned(updates::panel) ? updates::panel : owned(aboutPanel) ? aboutPanel : nullptr;
+        if (panel && IsDialogMessage(panel, &msg)) continue;
         if (!IsDialogMessage(win, &msg)) {
             TranslateMessage(&msg);
             DispatchMessage(&msg);
